@@ -15,7 +15,7 @@ import uuid
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, urlencode, urlparse, urlsplit, urlunsplit
 
 import imageio_ffmpeg
 import yt_dlp
@@ -883,6 +883,9 @@ def _is_youtube_recoverable_error(exc: Exception) -> bool:
     tokens = (
         "requested format is not available",
         "format not available",
+        "no video formats found",
+        "no formats found",
+        "no suitable formats",
         "failed to extract any player response",
         "unable to download api page",
         "http error 403",
@@ -907,10 +910,29 @@ def _is_probe_recoverable_error(exc: Exception) -> bool:
         for token in (
             "failed to extract any player response",
             "unable to extract initial player response",
+            "no video formats found",
+            "no formats found",
             "sign in to confirm",
             "this video is unavailable",
         )
     )
+
+
+def _normalize_youtube_single_url(url: str) -> str:
+    parsed = urlsplit(url)
+    host = (parsed.netloc or "").lower()
+    if "youtube.com" not in host and "youtu.be" not in host:
+        return url
+
+    query_items = parse_qsl(parsed.query, keep_blank_values=True)
+    if not query_items:
+        return url
+
+    # In single-video mode, drop playlist/radio context that can hide normal format lists.
+    drop_keys = {"list", "index", "start_radio", "pp", "feature"}
+    filtered = [(k, v) for (k, v) in query_items if k not in drop_keys]
+    new_query = urlencode(filtered, doseq=True)
+    return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, new_query, parsed.fragment))
 
 
 def _extract_info_with_profiles(normalized: str, base_options: dict, download: bool) -> dict:
@@ -1183,6 +1205,11 @@ def _build_fallback_quality_rows(formats: list, duration: int | float | None, ma
 def _friendly_extract_error(exc: Exception) -> str:
     msg = str(exc) or "Unknown download error"
     lowered = msg.lower()
+    if "no video formats found" in lowered or "no formats found" in lowered:
+        return (
+            "YouTube did not expose normal video formats for this request path. "
+            "The app retried with compatibility profiles and audio-capable fallback selectors."
+        )
     if "failed to extract any player response" in lowered:
         return (
             "YouTube changed player response format for this server path. "
@@ -1205,7 +1232,16 @@ def _friendly_extract_error(exc: Exception) -> str:
 
 def _is_format_unavailable_error(exc: Exception) -> bool:
     lowered = str(exc).lower()
-    return "requested format is not available" in lowered or "format not available" in lowered
+    return any(
+        token in lowered
+        for token in (
+            "requested format is not available",
+            "format not available",
+            "no video formats found",
+            "no formats found",
+            "no suitable formats",
+        )
+    )
 
 
 def _fallback_selector_from_label(label: str | None = None) -> str:
@@ -1225,6 +1261,7 @@ def _selector_chain(primary_selector: str | None, label: str | None = None) -> l
         "bestvideo*+bestaudio/best",
         "best",
         "bestvideo+bestaudio/best",  # Explicit video+audio fallback
+        "bestaudio/best",  # Some YouTube paths expose only audio formats.
         "worst",  # Absolute fallback: anything is better than nothing
     ]:
         if candidate and candidate not in chain:
@@ -1312,6 +1349,8 @@ def update_job(job_id: str, **kwargs) -> None:
 
 def extract_quality_options(url: str, cookies_file: str | None = None, proxy_url: str | None = None) -> dict:
     normalized, platform = ensure_valid_url(url)
+    if platform == "YouTube":
+        normalized = _normalize_youtube_single_url(normalized)
     cookies_file = _resolve_cookie_file(cookies_file)
 
     browser_headers = {
@@ -1574,7 +1613,9 @@ def run_single_job(
     proxy_url: str | None,
 ) -> None:
     try:
-        normalized, _ = ensure_valid_url(url)
+        normalized, platform = ensure_valid_url(url)
+        if platform == "YouTube":
+            normalized = _normalize_youtube_single_url(normalized)
         cookies_file = _resolve_cookie_file(cookies_file)
         temp_dir = Path(tempfile.mkdtemp(prefix="pulse_single_"))
         update_job(job_id, temp_dir=str(temp_dir), status="downloading", detail="Starting download")
