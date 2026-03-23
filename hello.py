@@ -1,6 +1,7 @@
 import argparse
 import atexit
 import base64
+import importlib.metadata
 import logging
 import json
 import os
@@ -244,6 +245,38 @@ def _resolve_cookie_file(cookies_file: str | None) -> str | None:
             handle.close()
         _COOKIE_ENV_PATH = handle.name
         return _COOKIE_ENV_PATH
+
+
+def _cookie_env_health() -> dict:
+    available = bool((os.getenv("PULSEDROP_COOKIES_TXT") or "").strip() or (os.getenv("PULSEDROP_COOKIES_B64") or "").strip())
+    if not available:
+        return {"available": False, "resolved": False, "valid_format": False}
+
+    try:
+        resolved = _resolve_cookie_file(None)
+    except Exception:
+        return {"available": True, "resolved": False, "valid_format": False}
+
+    if not resolved or not os.path.isfile(resolved):
+        return {"available": True, "resolved": False, "valid_format": False}
+
+    valid_format = False
+    try:
+        with open(resolved, "r", encoding="utf-8", errors="replace") as fh:
+            head = fh.read(1024)
+        lowered = head.lower()
+        valid_format = ("netscape" in lowered) or ("youtube.com" in lowered)
+    except Exception:
+        valid_format = False
+
+    return {"available": True, "resolved": True, "valid_format": valid_format}
+
+
+def _yt_dlp_version() -> str:
+    try:
+        return importlib.metadata.version("yt-dlp")
+    except Exception:
+        return "unknown"
 
 
 init_db()
@@ -1885,7 +1918,7 @@ def index() -> str:
 def health() -> Response:
     ffmpeg_ok = resolve_ffmpeg_location() is not None
     js_runtime = detect_js_runtime()
-    cookies_env_available = bool((os.getenv("PULSEDROP_COOKIES_TXT") or "").strip() or (os.getenv("PULSEDROP_COOKIES_B64") or "").strip())
+    cookies_env = _cookie_env_health()
     db_ok = True
     db_error = ""
     try:
@@ -1899,10 +1932,10 @@ def health() -> Response:
         {
             "request_id": _request_id(),
             "status": "ok" if db_ok else "degraded",
-            "yt_dlp": {"version": getattr(yt_dlp, "version", None).__dict__.get("__version__", "unknown") if getattr(yt_dlp, "version", None) else "unknown"},
+            "yt_dlp": {"version": _yt_dlp_version()},
             "ffmpeg": {"available": ffmpeg_ok},
             "js_runtime": {"available": bool(js_runtime), "name": js_runtime or "none"},
-            "cookies_env": {"available": cookies_env_available},
+            "cookies_env": cookies_env,
             "sqlite": {"available": db_ok, "error": db_error},
         }
     )
