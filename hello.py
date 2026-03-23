@@ -1218,14 +1218,35 @@ def extract_quality_options(url: str, cookies_file: str | None = None, proxy_url
         "source_address": "0.0.0.0",
         "http_headers": browser_headers,
         "sleep_interval_requests": 1,
+        # Allow format extraction even if some formats are unavailable
+        "allow_unplayable_formats": True,
+        "skip_unavailable_fragments": True,
     }
     if cookies_file:
         info_opts["cookiefile"] = cookies_file
     if proxy_url:
         info_opts["proxy"] = proxy_url
 
-    with YoutubeDL(info_opts) as ydl:
-        info = ydl.extract_info(normalized, download=False)
+    try:
+        with YoutubeDL(info_opts) as ydl:
+            info = ydl.extract_info(normalized, download=False)
+    except Exception as format_exc:
+        # If format extraction fails (e.g., all formats unavailable), return fallback quality
+        if "format" in str(format_exc).lower():
+            LOGGER.warning(f"Format extraction failed for {normalized}: {format_exc}. Using fallback.")
+            return {
+                "url": normalized,
+                "platform": platform,
+                "title": "Video (format unavailable, using auto-selection)",
+                "qualities": [
+                    {
+                        "label": "Best Available (auto-retry)",
+                        "format_id": None,
+                        "selector": "bestvideo*+bestaudio/best",
+                    }
+                ],
+            }
+        raise
 
     title = str(info.get("title") or "Unknown title")
     duration = info.get("duration")
@@ -1233,7 +1254,18 @@ def extract_quality_options(url: str, cookies_file: str | None = None, proxy_url
     qualities = _build_mp4_quality_rows(formats, duration)
 
     if not qualities:
-        raise RuntimeError("No MP4 quality formats were found for this video.")
+        # Return fallback when no MP4 formats found but extraction succeeded
+        qualities = _build_fallback_quality_rows(formats, duration)
+    
+    if not qualities:
+        # Last resort: return generic best-available option
+        qualities = [
+            {
+                "label": "Best Available (auto)",
+                "format_id": None,
+                "selector": "bestvideo*+bestaudio/best",
+            }
+        ]
 
     return {"url": normalized, "platform": platform, "title": title, "qualities": qualities}
 
@@ -1260,6 +1292,9 @@ def extract_direct_quality_options(url: str, cookies_file: str | None = None, pr
         "source_address": "0.0.0.0",
         "http_headers": browser_headers,
         "sleep_interval_requests": 1,
+        # Allow format extraction even if some formats are unavailable
+        "allow_unplayable_formats": True,
+        "skip_unavailable_fragments": True,
     }
     if cookies_file:
         info_opts["cookiefile"] = cookies_file
@@ -1329,27 +1364,88 @@ def extract_playlist_quality_options(url: str, cookies_file: str | None = None, 
         "source_address": "0.0.0.0",
         "http_headers": browser_headers,
         "sleep_interval_requests": 1,
+        # Allow format extraction even if some formats are unavailable
+        "allow_unplayable_formats": True,
+        "skip_unavailable_fragments": True,
     }
     if cookies_file:
         info_opts["cookiefile"] = cookies_file
     if proxy_url:
         info_opts["proxy"] = proxy_url
 
-    with YoutubeDL(info_opts) as ydl:
-        info = ydl.extract_info(normalized, download=False)
+    try:
+        with YoutubeDL(info_opts) as ydl:
+            info = ydl.extract_info(normalized, download=False)
+    except Exception as format_exc:
+        # If format extraction fails, return fallback
+        if "format" in str(format_exc).lower():
+            LOGGER.warning(f"Playlist format extraction failed for {normalized}: {format_exc}. Using fallback.")
+            return {
+                "url": normalized,
+                "platform": platform,
+                "title": "Playlist (format unavailable)",
+                "entry_count": 0,
+                "qualities": [
+                    {
+                        "label": "Best Available (auto-retry)",
+                        "format_id": None,
+                        "selector": "bestvideo*+bestaudio/best",
+                    }
+                ],
+            }
+        raise
 
     title = str(info.get("title") or "Unknown playlist")
     entries = info.get("entries") if isinstance(info.get("entries"), list) else []
     entry_count = len(entries)
     first_entry = next((entry for entry in entries if isinstance(entry, dict) and entry.get("formats")), None)
     if not first_entry:
-        raise RuntimeError("Could not read playlist quality formats. Try a public playlist URL.")
+        # Return fallback instead of raising
+        LOGGER.warning(f"Could not read playlist quality formats from {normalized}. Using fallback.")
+        return {
+            "url": normalized,
+            "platform": platform,
+            "title": title,
+            "entry_count": entry_count,
+            "qualities": [
+                {
+                    "label": "Best Available (auto)",
+                    "format_id": None,
+                    "selector": "bestvideo*+bestaudio/best",
+                }
+            ],
+        }
 
     duration = first_entry.get("duration")
     formats = first_entry.get("formats") or []
     qualities = _build_mp4_quality_rows(formats, duration)
+    
     if not qualities:
-        raise RuntimeError("No MP4 quality formats were found for this playlist.")
+        # Return fallback when no MP4 formats found but extraction succeeded
+        qualities = _build_fallback_quality_rows(formats, duration)
+    
+    if not qualities:
+        # Last resort: return generic best-available option
+        qualities = [
+            {
+                "label": "Best Available (auto)",
+                "format_id": None,
+                "selector": "bestvideo*+bestaudio/best",
+            }
+        ]
+    if not qualities:
+        # Return fallback when no MP4 formats found but extraction succeeded
+        qualities = _build_fallback_quality_rows(formats, duration)
+    
+    if not qualities:
+        # Last resort: return generic best-available option
+        qualities = [
+            {
+                "label": "Best Available (auto)",
+                "format_id": None,
+                "selector": "bestvideo*+bestaudio/best",
+            }
+        ]
 
     for row in qualities:
         total_size = None
