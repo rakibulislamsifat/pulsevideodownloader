@@ -18,6 +18,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import imageio_ffmpeg
+import yt_dlp
 from flask import Flask, Response, g, jsonify, render_template_string, request, send_file
 from yt_dlp import YoutubeDL
 
@@ -882,6 +883,7 @@ def _is_youtube_recoverable_error(exc: Exception) -> bool:
     tokens = (
         "requested format is not available",
         "format not available",
+        "failed to extract any player response",
         "unable to download api page",
         "http error 403",
         "signature extraction failed",
@@ -894,6 +896,21 @@ def _is_youtube_recoverable_error(exc: Exception) -> bool:
         "handshake",
     )
     return any(token in lowered for token in tokens)
+
+
+def _is_probe_recoverable_error(exc: Exception) -> bool:
+    lowered = str(exc).lower()
+    if _is_youtube_recoverable_error(exc):
+        return True
+    return any(
+        token in lowered
+        for token in (
+            "failed to extract any player response",
+            "unable to extract initial player response",
+            "sign in to confirm",
+            "this video is unavailable",
+        )
+    )
 
 
 def _extract_info_with_profiles(normalized: str, base_options: dict, download: bool) -> dict:
@@ -1166,6 +1183,11 @@ def _build_fallback_quality_rows(formats: list, duration: int | float | None, ma
 def _friendly_extract_error(exc: Exception) -> str:
     msg = str(exc) or "Unknown download error"
     lowered = msg.lower()
+    if "failed to extract any player response" in lowered:
+        return (
+            "YouTube changed player response format for this server path. "
+            "The app will fall back to auto-selection; if this repeats, ensure latest yt-dlp is installed on host build."
+        )
     if "sign in to confirm you" in lowered and "bot" in lowered:
         return (
             "YouTube anti-bot verification blocked this request. "
@@ -1324,13 +1346,13 @@ def extract_quality_options(url: str, cookies_file: str | None = None, proxy_url
     try:
         info = _extract_info_with_profiles(normalized, info_opts, download=False)
     except Exception as format_exc:
-        # If format extraction fails (e.g., all formats unavailable), return fallback quality
-        if "format" in str(format_exc).lower():
-            LOGGER.warning(f"Format extraction failed for {normalized}: {format_exc}. Using fallback.")
+        if _is_probe_recoverable_error(format_exc):
+            LOGGER.warning(f"Quality probe failed for {normalized}: {format_exc}. Using fallback.")
             return {
                 "url": normalized,
                 "platform": platform,
-                "title": "Video (format unavailable, using auto-selection)",
+                "title": "Video (auto-selection mode)",
+                "warning": _friendly_extract_error(format_exc),
                 "qualities": [
                     {
                         "label": "Best Available (auto-retry)",
@@ -1472,13 +1494,13 @@ def extract_playlist_quality_options(url: str, cookies_file: str | None = None, 
     try:
         info = _extract_info_with_profiles(normalized, info_opts, download=False)
     except Exception as format_exc:
-        # If format extraction fails, return fallback
-        if "format" in str(format_exc).lower():
-            LOGGER.warning(f"Playlist format extraction failed for {normalized}: {format_exc}. Using fallback.")
+        if _is_probe_recoverable_error(format_exc):
+            LOGGER.warning(f"Playlist quality probe failed for {normalized}: {format_exc}. Using fallback.")
             return {
                 "url": normalized,
                 "platform": platform,
-                "title": "Playlist (format unavailable)",
+                "title": "Playlist (auto-selection mode)",
+                "warning": _friendly_extract_error(format_exc),
                 "entry_count": 0,
                 "qualities": [
                     {
@@ -1836,6 +1858,7 @@ def health() -> Response:
         {
             "request_id": _request_id(),
             "status": "ok" if db_ok else "degraded",
+            "yt_dlp": {"version": getattr(yt_dlp, "version", None).__dict__.get("__version__", "unknown") if getattr(yt_dlp, "version", None) else "unknown"},
             "ffmpeg": {"available": ffmpeg_ok},
             "js_runtime": {"available": bool(js_runtime), "name": js_runtime or "none"},
             "cookies_env": {"available": cookies_env_available},
