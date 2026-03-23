@@ -900,6 +900,10 @@ def build_options(
         # Handle unavailable/volatile YouTube formats by allowing partially available formats
         "allow_unplayable_formats": True,
         "skip_unavailable_fragments": True,
+        # For playlists: skip entries that can't be downloaded instead of failing entire playlist
+        "skip_unavailable_entries": True,
+        # Ignore errors for individual entries
+        "ignore_no_formats_error": True,
     }
     if progress_hook:
         options["progress_hooks"] = [progress_hook]
