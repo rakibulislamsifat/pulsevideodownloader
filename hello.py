@@ -1125,6 +1125,62 @@ def _fallback_selector_from_label(label: str | None = None) -> str:
     return "bestvideo*+bestaudio/best"
 
 
+def _selector_chain(primary_selector: str | None, label: str | None = None) -> list[str]:
+    chain: list[str] = []
+    for candidate in [
+        (primary_selector or "").strip(),
+        _fallback_selector_from_label(label),
+        "bestvideo*+bestaudio/best",
+        "best",
+    ]:
+        if candidate and candidate not in chain:
+            chain.append(candidate)
+    return chain
+
+
+def _download_with_selector_chain(
+    normalized: str,
+    output_template: str,
+    cookies_file: str | None,
+    proxy_url: str | None,
+    playlist_mode: bool,
+    selectors: list[str],
+    progress_hook,
+    job_id: str,
+    retry_detail: str,
+) -> dict:
+    last_exc: Exception | None = None
+    for idx, selector in enumerate(selectors):
+        try:
+            options = build_options(
+                output_template,
+                cookies_file,
+                proxy_url,
+                playlist_mode=playlist_mode,
+                selector=selector,
+                progress_hook=progress_hook,
+            )
+            with YoutubeDL(options) as ydl:
+                return ydl.extract_info(normalized, download=True)
+        except Exception as exc:
+            last_exc = exc
+            if _is_format_unavailable_error(exc) and idx < len(selectors) - 1:
+                update_job(
+                    job_id,
+                    status="retrying",
+                    detail=retry_detail,
+                    speed_text="0 B/s",
+                    eta_text="--",
+                    retry_count=idx + 1,
+                )
+                continue
+            raise
+
+    if last_exc:
+        raise last_exc
+    raise RuntimeError("No selector candidates available for download.")
+
+
 def update_job(job_id: str, **kwargs) -> None:
     with JOBS_LOCK:
         job = JOBS.get(job_id)
@@ -1344,41 +1400,18 @@ def run_single_job(
                 )
 
         output_template = str(temp_dir / safe_output_template())
-        options = build_options(
-            output_template,
-            cookies_file,
-            proxy_url,
+        selectors = _selector_chain(selector, label)
+        info = _download_with_selector_chain(
+            normalized=normalized,
+            output_template=output_template,
+            cookies_file=cookies_file,
+            proxy_url=proxy_url,
             playlist_mode=False,
-            selector=selector,
+            selectors=selectors,
             progress_hook=progress_hook,
+            job_id=job_id,
+            retry_detail="Selected format unavailable. Retrying with alternative quality...",
         )
-
-        try:
-            with YoutubeDL(options) as ydl:
-                info = ydl.extract_info(normalized, download=True)
-        except Exception as first_exc:
-            if _is_format_unavailable_error(first_exc):
-                fallback_selector = _fallback_selector_from_label(label)
-                update_job(
-                    job_id,
-                    status="retrying",
-                    detail="Selected format became unavailable. Retrying with best available...",
-                    speed_text="0 B/s",
-                    eta_text="--",
-                    retry_count=1,
-                )
-                fallback_options = build_options(
-                    output_template,
-                    cookies_file,
-                    proxy_url,
-                    playlist_mode=False,
-                    selector=fallback_selector,
-                    progress_hook=progress_hook,
-                )
-                with YoutubeDL(fallback_options) as ydl:
-                    info = ydl.extract_info(normalized, download=True)
-            else:
-                raise
 
         files = _post_download_files(temp_dir)
         if not files:
@@ -1447,41 +1480,18 @@ def run_playlist_job(
                 )
 
         output_template = str(temp_dir / safe_output_template())
-        options = build_options(
-            output_template,
-            cookies_file,
-            proxy_url,
+        selectors = _selector_chain(selector, label)
+        info = _download_with_selector_chain(
+            normalized=normalized,
+            output_template=output_template,
+            cookies_file=cookies_file,
+            proxy_url=proxy_url,
             playlist_mode=True,
-            selector=selector,
+            selectors=selectors,
             progress_hook=progress_hook,
+            job_id=job_id,
+            retry_detail="Playlist format unavailable. Retrying with alternative quality...",
         )
-
-        try:
-            with YoutubeDL(options) as ydl:
-                info = ydl.extract_info(normalized, download=True)
-        except Exception as first_exc:
-            if _is_format_unavailable_error(first_exc):
-                fallback_selector = _fallback_selector_from_label(label)
-                update_job(
-                    job_id,
-                    status="retrying",
-                    detail="Playlist format unavailable. Retrying with best available...",
-                    speed_text="0 B/s",
-                    eta_text="--",
-                    retry_count=1,
-                )
-                fallback_options = build_options(
-                    output_template,
-                    cookies_file,
-                    proxy_url,
-                    playlist_mode=True,
-                    selector=fallback_selector,
-                    progress_hook=progress_hook,
-                )
-                with YoutubeDL(fallback_options) as ydl:
-                    info = ydl.extract_info(normalized, download=True)
-            else:
-                raise
 
         media_files = _post_download_files(temp_dir)
         if not media_files:
@@ -1547,41 +1557,23 @@ def run_direct_job(
                 )
 
         output_template = str(temp_dir / safe_output_template())
-        options = build_options(
-            output_template,
-            cookies_file,
-            proxy_url,
-            playlist_mode=False,
-            selector=chosen_selector,
-            progress_hook=progress_hook,
-        )
+        selectors = _selector_chain(chosen_selector, label)
 
         try:
-            with YoutubeDL(options) as ydl:
-                info = ydl.extract_info(normalized, download=True)
+            info = _download_with_selector_chain(
+                normalized=normalized,
+                output_template=output_template,
+                cookies_file=cookies_file,
+                proxy_url=proxy_url,
+                playlist_mode=False,
+                selectors=selectors,
+                progress_hook=progress_hook,
+                job_id=job_id,
+                retry_detail="Selected format unavailable. Retrying with alternative quality...",
+            )
         except Exception as first_exc:
             first_msg = str(first_exc).lower()
-            if _is_format_unavailable_error(first_exc):
-                fallback_selector = _fallback_selector_from_label(label)
-                update_job(
-                    job_id,
-                    status="retrying",
-                    detail="Selected format unavailable. Retrying with best available...",
-                    speed_text="0 B/s",
-                    eta_text="--",
-                    retry_count=1,
-                )
-                fallback_options = build_options(
-                    output_template,
-                    cookies_file,
-                    proxy_url,
-                    playlist_mode=False,
-                    selector=fallback_selector,
-                    progress_hook=progress_hook,
-                )
-                with YoutubeDL(fallback_options) as ydl:
-                    info = ydl.extract_info(normalized, download=True)
-            elif any(token in first_msg for token in ("10054", "handshake", "timed out", "forcibly closed")):
+            if any(token in first_msg for token in ("10054", "handshake", "timed out", "forcibly closed")):
                 LOGGER.warning(
                     "direct_retry request_id=%s job_id=%s reason=%s",
                     _request_id(),
@@ -1596,7 +1588,15 @@ def run_direct_job(
                     eta_text="--",
                     retry_count=1,
                 )
-                fallback = dict(options)
+                compatibility_selector = selectors[-1] if selectors else "bestvideo*+bestaudio/best"
+                fallback = build_options(
+                    output_template,
+                    cookies_file,
+                    proxy_url,
+                    playlist_mode=False,
+                    selector=compatibility_selector,
+                    progress_hook=progress_hook,
+                )
                 fallback["force_generic_extractor"] = True
                 fallback["nocheckcertificate"] = True
                 fallback["socket_timeout"] = 90
