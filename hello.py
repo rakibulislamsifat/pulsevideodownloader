@@ -897,6 +897,9 @@ def build_options(
         "continuedl": True,
         "overwrites": False,
         "quiet": False,
+        # Handle unavailable/volatile YouTube formats by allowing partially available formats
+        "allow_unplayable_formats": True,
+        "skip_unavailable_fragments": True,
     }
     if progress_hook:
         options["progress_hooks"] = [progress_hook]
@@ -1132,6 +1135,8 @@ def _selector_chain(primary_selector: str | None, label: str | None = None) -> l
         _fallback_selector_from_label(label),
         "bestvideo*+bestaudio/best",
         "best",
+        "bestvideo+bestaudio/best",  # Explicit video+audio fallback
+        "worst",  # Absolute fallback: anything is better than nothing
     ]:
         if candidate and candidate not in chain:
             chain.append(candidate)
