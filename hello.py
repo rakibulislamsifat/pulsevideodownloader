@@ -1365,6 +1365,33 @@ def _download_with_selector_chain(
                 continue
             raise selector_exc
 
+    # Final nuclear fallback for YouTube: bypass format validation when all selectors fail
+    if is_youtube and last_exc and _is_format_unavailable_error(last_exc):
+        try:
+            update_job(
+                job_id,
+                status="retrying",
+                detail="Attempting nuclear extractor fallback for YouTube...",
+                speed_text="0 B/s",
+                eta_text="--",
+                retry_count=len(selectors) + 1,
+            )
+            nuclear_options = build_options(
+                output_template,
+                cookies_file,
+                proxy_url,
+                playlist_mode=playlist_mode,
+                selector="best",
+                progress_hook=progress_hook,
+            )
+            nuclear_options["ignore_no_formats_error"] = True
+            with YoutubeDL(nuclear_options) as ydl:
+                LOGGER.warning("youtube_nuclear_fallback job_id=%s url=%s", job_id, normalized)
+                return ydl.extract_info(normalized, download=True)
+        except Exception as nuclear_exc:
+            LOGGER.warning("youtube_nuclear_fallback_failed job_id=%s error=%s", job_id, str(nuclear_exc))
+            last_exc = nuclear_exc
+
     if last_exc:
         raise last_exc
     raise RuntimeError("No selector candidates available for download.")
