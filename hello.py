@@ -1,4 +1,6 @@
 import argparse
+import atexit
+import base64
 import logging
 import json
 import os
@@ -188,6 +190,59 @@ def detect_js_runtime() -> str | None:
         if shutil.which(runtime):
             return runtime
     return None
+
+
+_COOKIE_ENV_LOCK = threading.Lock()
+_COOKIE_ENV_PATH: str | None = None
+
+
+def _cleanup_cookie_env_file() -> None:
+    global _COOKIE_ENV_PATH
+    if _COOKIE_ENV_PATH and os.path.isfile(_COOKIE_ENV_PATH):
+        try:
+            os.remove(_COOKIE_ENV_PATH)
+        except Exception:
+            pass
+
+
+atexit.register(_cleanup_cookie_env_file)
+
+
+def _resolve_cookie_file(cookies_file: str | None) -> str | None:
+    supplied = (cookies_file or "").strip()
+    if supplied:
+        if not os.path.isfile(supplied):
+            raise ValueError("Cookies file path not found")
+        return supplied
+
+    global _COOKIE_ENV_PATH
+    with _COOKIE_ENV_LOCK:
+        if _COOKIE_ENV_PATH and os.path.isfile(_COOKIE_ENV_PATH):
+            return _COOKIE_ENV_PATH
+
+        raw_cookies = (os.getenv("PULSEDROP_COOKIES_TXT") or "").strip()
+        b64_cookies = (os.getenv("PULSEDROP_COOKIES_B64") or "").strip()
+        cookie_text = ""
+
+        if raw_cookies:
+            cookie_text = raw_cookies
+        elif b64_cookies:
+            try:
+                cookie_text = base64.b64decode(b64_cookies).decode("utf-8", errors="replace")
+            except Exception as exc:
+                raise ValueError("Invalid PULSEDROP_COOKIES_B64 value") from exc
+
+        if not cookie_text:
+            return None
+
+        handle = tempfile.NamedTemporaryFile(prefix="pulsedrop_cookies_", suffix=".txt", delete=False, mode="w", encoding="utf-8")
+        try:
+            handle.write(cookie_text)
+            handle.flush()
+        finally:
+            handle.close()
+        _COOKIE_ENV_PATH = handle.name
+        return _COOKIE_ENV_PATH
 
 
 init_db()
@@ -1041,6 +1096,12 @@ def _build_fallback_quality_rows(formats: list, duration: int | float | None, ma
 def _friendly_extract_error(exc: Exception) -> str:
     msg = str(exc) or "Unknown download error"
     lowered = msg.lower()
+    if "sign in to confirm you" in lowered and "bot" in lowered:
+        return (
+            "YouTube anti-bot verification blocked this request. "
+            "Provide authenticated cookies: set PULSEDROP_COOKIES_TXT or PULSEDROP_COOKIES_B64 in your host environment, "
+            "or upload a valid cookies.txt path in the app."
+        )
     if any(token in lowered for token in ("timed out", "timeout", "10054", "forcibly closed", "handshake")):
         return "Network/TLS connection failed while reading this link. Try adding cookies.txt, a proxy, or retry in a few moments."
     if "unsupported url" in lowered or "no suitable extractor" in lowered:
@@ -1062,6 +1123,7 @@ def update_job(job_id: str, **kwargs) -> None:
 
 def extract_quality_options(url: str, cookies_file: str | None = None, proxy_url: str | None = None) -> dict:
     normalized, platform = ensure_valid_url(url)
+    cookies_file = _resolve_cookie_file(cookies_file)
 
     browser_headers = {
         "User-Agent": (
@@ -1103,6 +1165,7 @@ def extract_quality_options(url: str, cookies_file: str | None = None, proxy_url
 
 def extract_direct_quality_options(url: str, cookies_file: str | None = None, proxy_url: str | None = None) -> dict:
     normalized = ensure_http_url(url)
+    cookies_file = _resolve_cookie_file(cookies_file)
 
     browser_headers = {
         "User-Agent": (
@@ -1171,6 +1234,7 @@ def extract_direct_quality_options(url: str, cookies_file: str | None = None, pr
 
 def extract_playlist_quality_options(url: str, cookies_file: str | None = None, proxy_url: str | None = None) -> dict:
     normalized, platform = ensure_valid_url(url)
+    cookies_file = _resolve_cookie_file(cookies_file)
 
     browser_headers = {
         "User-Agent": (
@@ -1237,6 +1301,7 @@ def run_single_job(
 ) -> None:
     try:
         normalized, _ = ensure_valid_url(url)
+        cookies_file = _resolve_cookie_file(cookies_file)
         temp_dir = Path(tempfile.mkdtemp(prefix="pulse_single_"))
         update_job(job_id, temp_dir=str(temp_dir), status="downloading", detail="Starting download")
 
@@ -1310,6 +1375,7 @@ def run_playlist_job(
 ) -> None:
     try:
         normalized, _ = ensure_valid_url(url)
+        cookies_file = _resolve_cookie_file(cookies_file)
         temp_dir = Path(tempfile.mkdtemp(prefix="pulse_playlist_"))
         update_job(job_id, temp_dir=str(temp_dir), status="downloading", detail="Starting playlist download")
 
@@ -1388,6 +1454,7 @@ def run_direct_job(
 ) -> None:
     try:
         normalized = ensure_http_url(url)
+        cookies_file = _resolve_cookie_file(cookies_file)
         chosen_selector = selector or "bestvideo*+bestaudio/best"
         temp_dir = Path(tempfile.mkdtemp(prefix="pulse_direct_"))
         update_job(job_id, temp_dir=str(temp_dir), status="downloading", detail="Starting direct link download")
@@ -1490,6 +1557,7 @@ def index() -> str:
 def health() -> Response:
     ffmpeg_ok = resolve_ffmpeg_location() is not None
     js_runtime = detect_js_runtime()
+    cookies_env_available = bool((os.getenv("PULSEDROP_COOKIES_TXT") or "").strip() or (os.getenv("PULSEDROP_COOKIES_B64") or "").strip())
     db_ok = True
     db_error = ""
     try:
@@ -1505,6 +1573,7 @@ def health() -> Response:
             "status": "ok" if db_ok else "degraded",
             "ffmpeg": {"available": ffmpeg_ok},
             "js_runtime": {"available": bool(js_runtime), "name": js_runtime or "none"},
+            "cookies_env": {"available": cookies_env_available},
             "sqlite": {"available": db_ok, "error": db_error},
         }
     )
@@ -1515,10 +1584,9 @@ def qualities() -> Response:
     payload = request.get_json(silent=True) or {}
     url = str(payload.get("url", ""))
     proxy_url = str(payload.get("proxy", "") or "").strip() or None
-    cookies_file = str(payload.get("cookies", "") or "").strip() or None
+    raw_cookies_file = str(payload.get("cookies", "") or "").strip() or None
     try:
-        if cookies_file and not os.path.isfile(cookies_file):
-            return _json_error("Cookies file path not found", 400)
+        cookies_file = _resolve_cookie_file(raw_cookies_file)
         result = extract_quality_options(url, cookies_file=cookies_file, proxy_url=proxy_url)
         result["request_id"] = _request_id()
         return jsonify(result)
@@ -1532,10 +1600,9 @@ def direct_qualities() -> Response:
     payload = request.get_json(silent=True) or {}
     url = str(payload.get("url", ""))
     proxy_url = str(payload.get("proxy", "") or "").strip() or None
-    cookies_file = str(payload.get("cookies", "") or "").strip() or None
+    raw_cookies_file = str(payload.get("cookies", "") or "").strip() or None
     try:
-        if cookies_file and not os.path.isfile(cookies_file):
-            return _json_error("Cookies file path not found", 400)
+        cookies_file = _resolve_cookie_file(raw_cookies_file)
         result = extract_direct_quality_options(url, cookies_file=cookies_file, proxy_url=proxy_url)
         result["request_id"] = _request_id()
         return jsonify(result)
@@ -1549,10 +1616,9 @@ def playlist_qualities() -> Response:
     payload = request.get_json(silent=True) or {}
     url = str(payload.get("url", ""))
     proxy_url = str(payload.get("proxy", "") or "").strip() or None
-    cookies_file = str(payload.get("cookies", "") or "").strip() or None
+    raw_cookies_file = str(payload.get("cookies", "") or "").strip() or None
     try:
-        if cookies_file and not os.path.isfile(cookies_file):
-            return _json_error("Cookies file path not found", 400)
+        cookies_file = _resolve_cookie_file(raw_cookies_file)
         result = extract_playlist_quality_options(url, cookies_file=cookies_file, proxy_url=proxy_url)
         result["request_id"] = _request_id()
         return jsonify(result)
@@ -1569,14 +1635,13 @@ def start_download() -> Response:
     selector = str(payload.get("selector", ""))
     label = str(payload.get("label", "video"))
     proxy_url = str(payload.get("proxy", "") or "").strip() or None
-    cookies_file = str(payload.get("cookies", "") or "").strip() or None
+    raw_cookies_file = str(payload.get("cookies", "") or "").strip() or None
 
     if mode not in {"single", "playlist", "direct"}:
         return _json_error("Invalid mode", 400)
 
     try:
-        if cookies_file and not os.path.isfile(cookies_file):
-            return _json_error("Cookies file path not found", 400)
+        cookies_file = _resolve_cookie_file(raw_cookies_file)
         if mode == "direct":
             ensure_http_url(url)
         else:
