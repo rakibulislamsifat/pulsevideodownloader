@@ -867,6 +867,58 @@ def _youtube_extractor_args() -> dict:
     }
 
 
+def _youtube_extractor_profiles() -> list[dict]:
+    # Ordered from most permissive to most conservative client profiles.
+    return [
+        {"youtube": {"player_client": ["android", "web", "tv_embedded"]}},
+        {"youtube": {"player_client": ["android"]}},
+        {"youtube": {"player_client": ["web"]}},
+        {"youtube": {"player_client": ["tv_embedded"]}},
+    ]
+
+
+def _is_youtube_recoverable_error(exc: Exception) -> bool:
+    lowered = str(exc).lower()
+    tokens = (
+        "requested format is not available",
+        "format not available",
+        "unable to download api page",
+        "http error 403",
+        "signature extraction failed",
+        "nsig extraction failed",
+        "precondition check failed",
+        "remote end closed connection",
+        "timed out",
+        "timeout",
+        "forcibly closed",
+        "handshake",
+    )
+    return any(token in lowered for token in tokens)
+
+
+def _extract_info_with_profiles(normalized: str, base_options: dict, download: bool) -> dict:
+    is_youtube = platform_name(normalized) == "YouTube"
+    profiles = _youtube_extractor_profiles() if is_youtube else [None]
+    last_exc: Exception | None = None
+
+    for profile in profiles:
+        options = dict(base_options)
+        if profile is not None:
+            options["extractor_args"] = profile
+        try:
+            with YoutubeDL(options) as ydl:
+                return ydl.extract_info(normalized, download=download)
+        except Exception as exc:
+            last_exc = exc
+            if is_youtube and _is_youtube_recoverable_error(exc):
+                continue
+            raise
+
+    if last_exc:
+        raise last_exc
+    raise RuntimeError("Could not extract media info with available extractor profiles.")
+
+
 def build_options(
     output_template: str,
     cookies_file: str | None,
@@ -1169,22 +1221,47 @@ def _download_with_selector_chain(
     job_id: str,
     retry_detail: str,
 ) -> dict:
+    is_youtube = platform_name(normalized) == "YouTube"
+    profiles = _youtube_extractor_profiles() if is_youtube else [None]
     last_exc: Exception | None = None
     for idx, selector in enumerate(selectors):
-        try:
-            options = build_options(
-                output_template,
-                cookies_file,
-                proxy_url,
-                playlist_mode=playlist_mode,
-                selector=selector,
-                progress_hook=progress_hook,
+        base_options = build_options(
+            output_template,
+            cookies_file,
+            proxy_url,
+            playlist_mode=playlist_mode,
+            selector=selector,
+            progress_hook=progress_hook,
+        )
+        selector_exc: Exception | None = None
+        for profile_idx, profile in enumerate(profiles):
+            try:
+                options = dict(base_options)
+                if profile is not None:
+                    options["extractor_args"] = profile
+                with YoutubeDL(options) as ydl:
+                    return ydl.extract_info(normalized, download=True)
+            except Exception as exc:
+                selector_exc = exc
+                last_exc = exc
+                recoverable = _is_format_unavailable_error(exc) or (is_youtube and _is_youtube_recoverable_error(exc))
+                if recoverable and profile_idx < len(profiles) - 1:
+                    update_job(
+                        job_id,
+                        status="retrying",
+                        detail="Switching YouTube extractor profile...",
+                        speed_text="0 B/s",
+                        eta_text="--",
+                        retry_count=max(1, idx + profile_idx + 1),
+                    )
+                    continue
+                break
+
+        if selector_exc is not None:
+            recoverable_selector = _is_format_unavailable_error(selector_exc) or (
+                is_youtube and _is_youtube_recoverable_error(selector_exc)
             )
-            with YoutubeDL(options) as ydl:
-                return ydl.extract_info(normalized, download=True)
-        except Exception as exc:
-            last_exc = exc
-            if _is_format_unavailable_error(exc) and idx < len(selectors) - 1:
+            if recoverable_selector and idx < len(selectors) - 1:
                 update_job(
                     job_id,
                     status="retrying",
@@ -1194,7 +1271,7 @@ def _download_with_selector_chain(
                     retry_count=idx + 1,
                 )
                 continue
-            raise
+            raise selector_exc
 
     if last_exc:
         raise last_exc
@@ -1245,8 +1322,7 @@ def extract_quality_options(url: str, cookies_file: str | None = None, proxy_url
         info_opts["proxy"] = proxy_url
 
     try:
-        with YoutubeDL(info_opts) as ydl:
-            info = ydl.extract_info(normalized, download=False)
+        info = _extract_info_with_profiles(normalized, info_opts, download=False)
     except Exception as format_exc:
         # If format extraction fails (e.g., all formats unavailable), return fallback quality
         if "format" in str(format_exc).lower():
@@ -1321,8 +1397,7 @@ def extract_direct_quality_options(url: str, cookies_file: str | None = None, pr
         info_opts["proxy"] = proxy_url
 
     try:
-        with YoutubeDL(info_opts) as ydl:
-            info = ydl.extract_info(normalized, download=False)
+        info = _extract_info_with_profiles(normalized, info_opts, download=False)
     except Exception as exc:
         # Return a safe best-only row so users can still try download even if metadata probing fails.
         return {
@@ -1395,8 +1470,7 @@ def extract_playlist_quality_options(url: str, cookies_file: str | None = None, 
         info_opts["proxy"] = proxy_url
 
     try:
-        with YoutubeDL(info_opts) as ydl:
-            info = ydl.extract_info(normalized, download=False)
+        info = _extract_info_with_profiles(normalized, info_opts, download=False)
     except Exception as format_exc:
         # If format extraction fails, return fallback
         if "format" in str(format_exc).lower():
@@ -1454,20 +1528,6 @@ def extract_playlist_quality_options(url: str, cookies_file: str | None = None, 
                 "selector": "bestvideo*+bestaudio/best",
             }
         ]
-    if not qualities:
-        # Return fallback when no MP4 formats found but extraction succeeded
-        qualities = _build_fallback_quality_rows(formats, duration)
-    
-    if not qualities:
-        # Last resort: return generic best-available option
-        qualities = [
-            {
-                "label": "Best Available (auto)",
-                "format_id": None,
-                "selector": "bestvideo*+bestaudio/best",
-            }
-        ]
-
     for row in qualities:
         total_size = None
         if isinstance(row.get("size_bytes"), int) and entry_count > 0:
