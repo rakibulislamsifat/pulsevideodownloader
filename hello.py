@@ -471,8 +471,15 @@ HTML_TEMPLATE = """
     <section class=\"section\">
       <h2>Any Video Downloader (Direct Link)</h2>
       <form id=\"direct-form\" class=\"grid\">
-        <input id=\"direct-url\" class=\"input\" type=\"text\" placeholder=\"Paste any direct/public video page or file link\" required>
-                <div class=\"row\"><button class=\"btn\" type=\"submit\">Show Quality + Size</button></div>
+        <div class=\"row\" style=\"display: flex; gap: 5px; align-items: center;\">
+          <input id=\"direct-url\" class=\"input\" type=\"text\" placeholder=\"Paste any direct/public video page or file link\" required style=\"flex: 1;\">
+          <button type=\"button\" id=\"direct-add-btn\" class=\"btn\" style=\"padding: 10px 15px; min-width: 50px;\" title=\"Add another URL to queue\">+</button>
+        </div>
+        <div id=\"direct-queue-wrap\" class=\"hidden\" style=\"margin-top: 10px; padding: 10px; border: 1px solid #ddd; border-radius: 4px;\">
+          <strong>Queue:</strong>
+          <div id=\"direct-queue-list\" style=\"margin-top: 5px; max-height: 200px; overflow-y: auto;\"></div>
+        </div>
+        <div class=\"row\"><button class=\"btn\" type=\"submit\" id=\"direct-submit-btn\">Show Quality + Size</button></div>
       </form>
       <div id=\"direct-info\" class=\"meta\" style=\"margin-top:10px;\"></div>
             <div id=\"direct-table-wrap\" class=\"hidden\">
@@ -484,8 +491,9 @@ HTML_TEMPLATE = """
       <div id=\"direct-progress\" class=\"progress-wrap hidden\">
         <div class=\"meta\" id=\"direct-progress-text\">Preparing...</div>
         <div class=\"progress-bar\"><div id=\"direct-progress-fill\" class=\"progress-fill\"></div></div>
+        <button type=\"button\" id=\"direct-cancel-btn\" class=\"btn\" style=\"margin-top: 10px; background-color: #d32f2f;\">Cancel Download</button>
       </div>
-      <div class=\"small\">Use this when you only have a direct/public video link and not a specific platform flow.</div>
+      <div class=\"small\">Use this when you only have a direct/public video link and not a specific platform flow. Add multiple URLs with the <strong>+</strong> button to queue them.</div>
     </section>
   </div>
 
@@ -611,15 +619,63 @@ HTML_TEMPLATE = """
 
           if (state.status === 'completed') {
             clearInterval(timer);
-            window.location.href = '/download-result/' + encodeURIComponent(jobId);
+            if (mode === 'direct') {
+              // For direct mode, show download link and continue queue
+              text.textContent = `✅ Completed! `;
+              const link = document.createElement('a');
+              link.href = '/download-result/' + encodeURIComponent(jobId);
+              link.textContent = 'Download here';
+              link.style.color = '#0066cc';
+              link.style.textDecoration = 'underline';
+              text.appendChild(link);
+              
+              // Process next in queue after 2 seconds
+              currentDownloadJobId = null;
+              setTimeout(() => {
+                const queue = getDirectQueue();
+                if (queue.length > 0) {
+                  directInfo.textContent = 'Processing next in queue...';
+                  processDirectQueue();
+                } else {
+                  directInfo.textContent = 'Queue complete!';
+                  directProgress.classList.add('hidden');
+                }
+              }, 2000);
+            } else {
+              window.location.href = '/download-result/' + encodeURIComponent(jobId);
+            }
           }
           if (state.status === 'failed') {
             clearInterval(timer);
             text.textContent = 'Failed: ' + state.error;
+            if (mode === 'direct') {
+              currentDownloadJobId = null;
+              // Try next in queue after 2 seconds
+              setTimeout(() => {
+                const queue = getDirectQueue();
+                if (queue.length > 0) {
+                  directInfo.textContent = 'Failed. Processing next in queue...';
+                  processDirectQueue();
+                } else {
+                  directProgress.classList.add('hidden');
+                }
+              }, 2000);
+            }
           }
         } catch (err) {
           clearInterval(timer);
           text.textContent = 'Failed to poll status';
+          if (mode === 'direct') {
+            currentDownloadJobId = null;
+            setTimeout(() => {
+              const queue = getDirectQueue();
+              if (queue.length > 0) {
+                processDirectQueue();
+              } else {
+                directProgress.classList.add('hidden');
+              }
+            }, 2000);
+          }
         }
       }, 1000);
     }
@@ -712,13 +768,26 @@ HTML_TEMPLATE = """
                 btn.onclick = async () => {
                     directProgressFill.style.width = '0%';
                     directProgressText.textContent = 'Starting...';
-                    await startDownloadJob({
+                    const payload = {
                         mode: 'direct',
                         url,
                         selector: row.selector,
                         label: row.label,
                         ...netOptions(),
-                    }, 'direct');
+                    };
+                    const resp = await fetch('/start-download', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(payload),
+                    });
+                    const data = await resp.json();
+                    if (!resp.ok) {
+                        const req = data.request_id ? ` [request ${data.request_id}]` : '';
+                        directProgressText.textContent = 'Failed: ' + (data.error || 'Unable to start download') + req;
+                        return;
+                    }
+                    currentDownloadJobId = data.job_id;
+                    pollJob(data.job_id, 'direct');
                 };
 
                 action.appendChild(btn);
@@ -784,32 +853,153 @@ HTML_TEMPLATE = """
       }
     });
 
-    directForm.addEventListener('submit', async (ev) => {
-      ev.preventDefault();
-      const url = document.getElementById('direct-url').value;
-            directWrap.classList.add('hidden');
-            directInfo.textContent = 'Loading direct-link quality options...';
+    // ===== DIRECT LINK QUEUE MANAGEMENT =====
+    const QUEUE_STORAGE_KEY = 'directDownloadQueue';
+    let currentDownloadJobId = null;
+    
+    function getDirectQueue() {
+      const stored = localStorage.getItem(QUEUE_STORAGE_KEY);
+      return stored ? JSON.parse(stored) : [];
+    }
+    
+    function saveDirectQueue(queue) {
+      localStorage.setItem(QUEUE_STORAGE_KEY, JSON.stringify(queue));
+      updateDirectQueueUI();
+    }
+    
+    function addToDirectQueue(url) {
+      const queue = getDirectQueue();
+      if (!queue.some(item => item.url === url)) {
+        queue.push({ url, id: Date.now() });
+        saveDirectQueue(queue);
+        document.getElementById('direct-url').value = '';
+      }
+    }
+    
+    function removeFromDirectQueue(id) {
+      let queue = getDirectQueue();
+      queue = queue.filter(item => item.id !== id);
+      saveDirectQueue(queue);
+    }
+    
+    function updateDirectQueueUI() {
+      const queue = getDirectQueue();
+      const queueWrap = document.getElementById('direct-queue-wrap');
+      const queueList = document.getElementById('direct-queue-list');
+      
+      if (queue.length === 0) {
+        queueWrap.classList.add('hidden');
+        return;
+      }
+      
+      queueWrap.classList.remove('hidden');
+      queueList.innerHTML = '';
+      
+      for (const item of queue) {
+        const itemDiv = document.createElement('div');
+        itemDiv.style.display = 'flex';
+        itemDiv.style.justifyContent = 'space-between';
+        itemDiv.style.alignItems = 'center';
+        itemDiv.style.padding = '5px';
+        itemDiv.style.marginBottom = '5px';
+        itemDiv.style.backgroundColor = '#f5f5f5';
+        itemDiv.style.borderRadius = '3px';
+        itemDiv.style.fontSize = '12px';
+        
+        const urlSpan = document.createElement('span');
+        urlSpan.textContent = item.url.length > 60 ? item.url.substring(0, 60) + '...' : item.url;
+        
+        const removeBtn = document.createElement('button');
+        removeBtn.textContent = '✕';
+        removeBtn.type = 'button';
+        removeBtn.style.padding = '2px 8px';
+        removeBtn.style.fontSize = '12px';
+        removeBtn.style.backgroundColor = '#ff4444';
+        removeBtn.style.color = 'white';
+        removeBtn.style.border = 'none';
+        removeBtn.style.borderRadius = '3px';
+        removeBtn.style.cursor = 'pointer';
+        removeBtn.onclick = () => removeFromDirectQueue(item.id);
+        
+        itemDiv.appendChild(urlSpan);
+        itemDiv.appendChild(removeBtn);
+        queueList.appendChild(itemDiv);
+      }
+    }
+    
+    async function processDirectQueue() {
+      const queue = getDirectQueue();
+      if (queue.length === 0) return;
+      
+      const item = queue[0];
+      removeFromDirectQueue(item.id);
+      
       try {
-                const resp = await fetch('/direct-qualities', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ url, ...netOptions() })
-                });
-                const data = await resp.json();
-                if (!resp.ok) {
-                                        const req = data.request_id ? ` [request ${data.request_id}]` : '';
-                                        directInfo.textContent = (data.error || 'Unable to read direct quality list') + req;
-                    return;
-                }
-
-                                const warning = data.warning ? ` | ${data.warning}` : '';
-                                directInfo.textContent = `${data.title}${warning}`;
-                renderDirectRows(url, data.qualities);
-                directWrap.classList.remove('hidden');
+        directWrap.classList.add('hidden');
+        directInfo.textContent = `Loading qualities for: ${item.url}`;
+        
+        const resp = await fetch('/direct-qualities', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url: item.url, ...netOptions() })
+        });
+        
+        const data = await resp.json();
+        if (!resp.ok) {
+          const req = data.request_id ? ` [request ${data.request_id}]` : '';
+          directInfo.textContent = `Failed: ${data.error || 'Unable to read quality list'}${req}`;
+          // Continue to next in queue
+          setTimeout(() => processDirectQueue(), 2000);
+          return;
+        }
+        
+        const warning = data.warning ? ` | ${data.warning}` : '';
+        directInfo.textContent = `${data.title}${warning}`;
+        renderDirectRows(item.url, data.qualities);
+        directWrap.classList.remove('hidden');
       } catch (err) {
-                directInfo.textContent = 'Request failed. Please try again.';
+        directInfo.textContent = 'Request failed. Trying next in queue...';
+        setTimeout(() => processDirectQueue(), 2000);
+      }
+    }
+    
+    document.getElementById('direct-add-btn').addEventListener('click', (ev) => {
+      ev.preventDefault();
+      const url = document.getElementById('direct-url').value.trim();
+      if (url) {
+        addToDirectQueue(url);
       }
     });
+
+    directForm.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const url = document.getElementById('direct-url').value.trim();
+      if (url) {
+        addToDirectQueue(url);
+      }
+      processDirectQueue();
+    });
+    
+    document.getElementById('direct-cancel-btn').addEventListener('click', async () => {
+      if (currentDownloadJobId) {
+        try {
+          await fetch('/cancel-download', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ job_id: currentDownloadJobId })
+          });
+          currentDownloadJobId = null;
+          directProgress.classList.add('hidden');
+          directInfo.textContent = 'Download cancelled. Processing next in queue...';
+          setTimeout(() => processDirectQueue(), 1500);
+        } catch (err) {
+          directInfo.textContent = 'Error cancelling download.';
+        }
+      }
+    });
+    
+    // Restore queue UI on page load
+    updateDirectQueueUI();
 
         loadHealth();
   </script>
@@ -2108,6 +2298,31 @@ def download_status(job_id: str) -> Response:
             "request_id": _request_id(),
         }
     return jsonify(payload)
+
+
+@APP.route("/cancel-download", methods=["POST"])
+def cancel_download() -> Response:
+    payload = request.get_json(silent=True) or {}
+    job_id = str(payload.get("job_id", "")).strip()
+    if not job_id:
+        return _json_error("Missing job_id", 400)
+    
+    with JOBS_LOCK:
+        job = JOBS.get(job_id)
+    
+    if not job:
+        job = load_job_from_db(job_id)
+    
+    if not job:
+        return _json_error("Job not found", 404)
+    
+    # Mark job as cancelled
+    if job.status in ("queued", "downloading"):
+        job.status = "cancelled"
+        job.error = "Download cancelled by user"
+        update_job(job_id, status="cancelled", error="Download cancelled by user")
+    
+    return jsonify({"job_id": job_id, "status": "cancelled", "request_id": _request_id()})
 
 
 @APP.route("/download-result/<job_id>", methods=["GET"])
