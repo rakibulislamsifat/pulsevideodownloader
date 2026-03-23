@@ -1,0 +1,1696 @@
+import argparse
+import logging
+import json
+import os
+import re
+import shutil
+import sqlite3
+import sys
+import tempfile
+import threading
+import time
+import uuid
+import zipfile
+from dataclasses import dataclass, field
+from pathlib import Path
+from urllib.parse import urlparse
+
+import imageio_ffmpeg
+from flask import Flask, Response, g, jsonify, render_template_string, request, send_file
+from yt_dlp import YoutubeDL
+
+
+APP = Flask(__name__)
+DOWNLOAD_DIR = Path(__file__).resolve().parent / "downloads"
+DOWNLOAD_DIR.mkdir(exist_ok=True)
+DB_PATH = Path(__file__).resolve().parent / "pulsedrop_jobs.sqlite3"
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(message)s",
+)
+LOGGER = logging.getLogger("pulsedrop")
+
+JOBS_LOCK = threading.Lock()
+JOBS: dict[str, "DownloadJob"] = {}
+
+
+@dataclass
+class DownloadJob:
+    job_id: str
+    mode: str
+    status: str = "queued"
+    progress_percent: float = 0.0
+    speed_text: str = "0 B/s"
+    eta_text: str = "--"
+    detail: str = "Preparing"
+    error: str = ""
+    temp_dir: str = ""
+    artifact_path: str = ""
+    download_name: str = ""
+    retry_count: int = 0
+    created_at: float = field(default_factory=time.time)
+
+
+def _db_connect() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_db() -> None:
+    with _db_connect() as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS jobs (
+                job_id TEXT PRIMARY KEY,
+                mode TEXT NOT NULL,
+                status TEXT NOT NULL,
+                progress_percent REAL NOT NULL,
+                speed_text TEXT NOT NULL,
+                eta_text TEXT NOT NULL,
+                detail TEXT NOT NULL,
+                error TEXT NOT NULL,
+                temp_dir TEXT NOT NULL,
+                artifact_path TEXT NOT NULL,
+                download_name TEXT NOT NULL,
+                retry_count INTEGER NOT NULL,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL
+            )
+            """
+        )
+
+
+def persist_job(job: DownloadJob) -> None:
+    now = time.time()
+    with _db_connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO jobs (
+                job_id, mode, status, progress_percent, speed_text, eta_text,
+                detail, error, temp_dir, artifact_path, download_name, retry_count,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(job_id) DO UPDATE SET
+                mode=excluded.mode,
+                status=excluded.status,
+                progress_percent=excluded.progress_percent,
+                speed_text=excluded.speed_text,
+                eta_text=excluded.eta_text,
+                detail=excluded.detail,
+                error=excluded.error,
+                temp_dir=excluded.temp_dir,
+                artifact_path=excluded.artifact_path,
+                download_name=excluded.download_name,
+                retry_count=excluded.retry_count,
+                updated_at=excluded.updated_at
+            """,
+            (
+                job.job_id,
+                job.mode,
+                job.status,
+                job.progress_percent,
+                job.speed_text,
+                job.eta_text,
+                job.detail,
+                job.error,
+                job.temp_dir,
+                job.artifact_path,
+                job.download_name,
+                int(job.retry_count),
+                float(job.created_at),
+                float(now),
+            ),
+        )
+
+
+def load_job_from_db(job_id: str) -> DownloadJob | None:
+    with _db_connect() as conn:
+        row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+    if not row:
+        return None
+    return DownloadJob(
+        job_id=row["job_id"],
+        mode=row["mode"],
+        status=row["status"],
+        progress_percent=float(row["progress_percent"]),
+        speed_text=row["speed_text"],
+        eta_text=row["eta_text"],
+        detail=row["detail"],
+        error=row["error"],
+        temp_dir=row["temp_dir"],
+        artifact_path=row["artifact_path"],
+        download_name=row["download_name"],
+        retry_count=int(row["retry_count"]),
+        created_at=float(row["created_at"]),
+    )
+
+
+def _request_id() -> str:
+    try:
+        rid = getattr(g, "request_id", None)
+        if isinstance(rid, str) and rid:
+            return rid
+    except Exception:
+        pass
+    return "n/a"
+
+
+def _json_error(message: str, status_code: int = 400) -> tuple[Response, int]:
+    return jsonify({"error": message, "request_id": _request_id()}), status_code
+
+
+@APP.before_request
+def before_request_logging() -> None:
+    incoming = request.headers.get("X-Request-ID") or request.headers.get("X-Request-Id")
+    g.request_id = (incoming or uuid.uuid4().hex[:12]).strip()
+    g.request_start = time.time()
+
+
+@APP.after_request
+def after_request_logging(response: Response) -> Response:
+    elapsed_ms = int((time.time() - float(getattr(g, "request_start", time.time()))) * 1000)
+    response.headers["X-Request-ID"] = _request_id()
+    LOGGER.info(
+        "request_complete request_id=%s method=%s path=%s status=%s elapsed_ms=%s",
+        _request_id(),
+        request.method,
+        request.path,
+        response.status_code,
+        elapsed_ms,
+    )
+    return response
+
+
+def detect_js_runtime() -> str | None:
+    for runtime in ("node", "deno", "bun"):
+        if shutil.which(runtime):
+            return runtime
+    return None
+
+
+init_db()
+
+
+HTML_TEMPLATE = """
+<!doctype html>
+<html lang=\"en\">
+<head>
+  <meta charset=\"utf-8\">
+  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">
+  <title>PulseDrop Downloader</title>
+  <style>
+    @import url('https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;700&family=Sora:wght@600;700&display=swap');
+
+    :root {
+      --ink: #fdf6e3;
+      --muted: #e8dfc4;
+      --bg-deep: #141119;
+      --bg-mid: #24192d;
+      --line: rgba(255, 246, 220, 0.18);
+      --orange: #ff934f;
+      --mint: #56f39a;
+      --danger: #ff6767;
+      --glow: 0 12px 40px rgba(255, 147, 79, 0.18);
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      color: var(--ink);
+      font-family: \"Space Grotesk\", \"Segoe UI\", sans-serif;
+      background:
+        radial-gradient(900px 500px at 8% -10%, rgba(255,147,79,0.22), transparent 60%),
+        radial-gradient(900px 500px at 100% 110%, rgba(86,243,154,0.18), transparent 62%),
+        linear-gradient(155deg, var(--bg-deep), var(--bg-mid));
+      padding: 22px;
+      display: grid;
+      place-items: center;
+    }
+    .shell {
+      width: min(940px, 100%);
+      border-radius: 24px;
+      padding: 26px;
+      border: 1px solid var(--line);
+      background: linear-gradient(180deg, rgba(255,255,255,0.06), rgba(255,255,255,0.03));
+      box-shadow: var(--glow);
+      backdrop-filter: blur(8px);
+    }
+    .title {
+      margin: 0;
+      font-family: \"Sora\", \"Space Grotesk\", sans-serif;
+      font-size: clamp(1.8rem, 4.7vw, 3rem);
+      letter-spacing: 0.02em;
+    }
+    .subtitle {
+      margin: 8px 0 18px;
+      color: var(--muted);
+      font-size: 1rem;
+    }
+        .badge-row {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
+            margin-bottom: 14px;
+        }
+        .badge {
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+            padding: 7px 10px;
+            border-radius: 999px;
+            font-size: 0.82rem;
+            border: 1px solid var(--line);
+            color: var(--muted);
+            background: rgba(255,255,255,0.05);
+        }
+        .badge.ok { color: #b8ffd8; border-color: rgba(86, 243, 154, 0.5); }
+        .badge.warn { color: #ffd6a8; border-color: rgba(255, 193, 102, 0.5); }
+        .badge.err { color: #ffd0d0; border-color: rgba(255, 103, 103, 0.5); }
+    .section {
+      margin-top: 16px;
+      border: 1px solid var(--line);
+      border-radius: 16px;
+      padding: 14px;
+      background: rgba(0, 0, 0, 0.2);
+    }
+    .section h2 {
+      margin: 0 0 10px;
+      font-family: \"Sora\", \"Space Grotesk\", sans-serif;
+      font-size: 1.1rem;
+    }
+    .grid { display: grid; gap: 12px; }
+    .input {
+      width: 100%;
+      background: rgba(0, 0, 0, 0.24);
+      color: var(--ink);
+      border: 1px solid var(--line);
+      border-radius: 14px;
+      padding: 13px 14px;
+      font-size: 1rem;
+      outline: none;
+    }
+    .row { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; }
+    .btn {
+      border: none;
+      border-radius: 14px;
+      padding: 12px 18px;
+      font-size: 0.98rem;
+      font-weight: 700;
+      color: #1d130b;
+      cursor: pointer;
+      background: linear-gradient(135deg, #ffc166, var(--orange));
+    }
+    .meta { color: var(--muted); display: grid; gap: 6px; font-size: 0.93rem; }
+    .small { color: var(--muted); margin-top: 14px; font-size: 0.88rem; line-height: 1.4; }
+    table {
+      width: 100%; border-collapse: collapse; margin-top: 10px;
+      border: 1px solid var(--line); border-radius: 12px; overflow: hidden; font-size: 0.9rem;
+    }
+    th, td { text-align: left; padding: 10px; border-bottom: 1px solid rgba(255, 255, 255, 0.08); }
+    th { color: var(--muted); background: rgba(255, 255, 255, 0.04); }
+    .hidden { display: none; }
+    .row-action {
+      border: none; border-radius: 10px; background: linear-gradient(135deg, #5af2b6, #8affcf);
+      color: #1b150f; font-weight: 700; padding: 8px 10px; cursor: pointer;
+    }
+    .progress-wrap { margin-top: 10px; }
+    .progress-bar { height: 12px; border-radius: 999px; background: rgba(255,255,255,0.12); overflow: hidden; }
+    .progress-fill { height: 100%; width: 0%; background: linear-gradient(90deg, var(--mint), #84ffc7); }
+  </style>
+</head>
+<body>
+  <div class=\"shell\">
+    <h1 class=\"title\">PulseDrop Downloader</h1>
+    <p class=\"subtitle\">Choose quality first, then download with native browser download flow.</p>
+        <div class=\"badge-row\" id=\"health-badges\"></div>
+
+    <section class=\"section\">
+      <h2>Single Video Downloader</h2>
+      <form id=\"quality-form\" class=\"grid\">
+        <input id=\"video-url\" class=\"input\" type=\"text\" placeholder=\"Paste YouTube / Facebook / Instagram / TikTok video link\" required>
+                <input id="net-proxy" class="input" type="text" placeholder="Optional proxy (e.g. http://127.0.0.1:7890)">
+                <input id="net-cookies" class="input" type="text" placeholder="Optional cookies.txt full path (e.g. E:/Javascript/Python/cookies.txt)">
+        <div class=\"row\"><button class=\"btn\" type=\"submit\">Show Available Quality</button></div>
+      </form>
+
+      <div id=\"quality-info\" class=\"meta\" style=\"margin-top:10px;\"></div>
+      <div id=\"quality-table-wrap\" class=\"hidden\">
+        <table>
+          <thead><tr><th>Quality</th><th>Estimated Size</th><th>Action</th></tr></thead>
+          <tbody id=\"quality-table-body\"></tbody>
+        </table>
+      </div>
+
+      <div id=\"single-progress\" class=\"progress-wrap hidden\">
+        <div class=\"meta\" id=\"single-progress-text\">Preparing...</div>
+        <div class=\"progress-bar\"><div id=\"single-progress-fill\" class=\"progress-fill\"></div></div>
+      </div>
+    </section>
+
+    <section class=\"section\">
+      <h2>Playlist Downloader (Separate Box)</h2>
+      <form id=\"playlist-form\" class=\"grid\">
+        <input id=\"playlist-url\" class=\"input\" type=\"text\" placeholder=\"Paste playlist link\" required>
+                <div class=\"row\"><button class=\"btn\" type=\"submit\">Show Playlist Quality</button></div>
+      </form>
+      <div id=\"playlist-info\" class=\"meta\" style=\"margin-top:10px;\"></div>
+            <div id=\"playlist-table-wrap\" class=\"hidden\">
+                <table>
+                    <thead><tr><th>Quality</th><th>Per Video</th><th>Approx Total</th><th>Action</th></tr></thead>
+                    <tbody id=\"playlist-table-body\"></tbody>
+                </table>
+            </div>
+      <div id=\"playlist-progress\" class=\"progress-wrap hidden\">
+        <div class=\"meta\" id=\"playlist-progress-text\">Preparing...</div>
+        <div class=\"progress-bar\"><div id=\"playlist-progress-fill\" class=\"progress-fill\"></div></div>
+      </div>
+      <div class=\"small\">Playlist is downloaded sequentially, then browser receives one ZIP file.</div>
+    </section>
+
+    <section class=\"section\">
+      <h2>Any Video Downloader (Direct Link)</h2>
+      <form id=\"direct-form\" class=\"grid\">
+        <input id=\"direct-url\" class=\"input\" type=\"text\" placeholder=\"Paste any direct/public video page or file link\" required>
+                <div class=\"row\"><button class=\"btn\" type=\"submit\">Show Quality + Size</button></div>
+      </form>
+      <div id=\"direct-info\" class=\"meta\" style=\"margin-top:10px;\"></div>
+            <div id=\"direct-table-wrap\" class=\"hidden\">
+                <table>
+                    <thead><tr><th>Quality</th><th>Estimated Size</th><th>Action</th></tr></thead>
+                    <tbody id=\"direct-table-body\"></tbody>
+                </table>
+            </div>
+      <div id=\"direct-progress\" class=\"progress-wrap hidden\">
+        <div class=\"meta\" id=\"direct-progress-text\">Preparing...</div>
+        <div class=\"progress-bar\"><div id=\"direct-progress-fill\" class=\"progress-fill\"></div></div>
+      </div>
+      <div class=\"small\">Use this when you only have a direct/public video link and not a specific platform flow.</div>
+    </section>
+  </div>
+
+  <script>
+    const qualityForm = document.getElementById('quality-form');
+    const qualityInfo = document.getElementById('quality-info');
+    const qualityWrap = document.getElementById('quality-table-wrap');
+    const qualityBody = document.getElementById('quality-table-body');
+    const singleProgress = document.getElementById('single-progress');
+    const singleProgressText = document.getElementById('single-progress-text');
+    const singleProgressFill = document.getElementById('single-progress-fill');
+
+    const playlistForm = document.getElementById('playlist-form');
+    const playlistInfo = document.getElementById('playlist-info');
+    const playlistWrap = document.getElementById('playlist-table-wrap');
+    const playlistBody = document.getElementById('playlist-table-body');
+    const playlistProgress = document.getElementById('playlist-progress');
+    const playlistProgressText = document.getElementById('playlist-progress-text');
+    const playlistProgressFill = document.getElementById('playlist-progress-fill');
+
+    const directForm = document.getElementById('direct-form');
+    const directInfo = document.getElementById('direct-info');
+    const directWrap = document.getElementById('direct-table-wrap');
+    const directBody = document.getElementById('direct-table-body');
+    const directProgress = document.getElementById('direct-progress');
+    const directProgressText = document.getElementById('direct-progress-text');
+    const directProgressFill = document.getElementById('direct-progress-fill');
+        const healthBadges = document.getElementById('health-badges');
+
+        function showBadges(items) {
+            healthBadges.innerHTML = '';
+            for (const item of items) {
+                const span = document.createElement('span');
+                span.className = `badge ${item.level}`;
+                span.textContent = `${item.label}: ${item.value}`;
+                healthBadges.appendChild(span);
+            }
+        }
+
+        async function loadHealth() {
+            try {
+                const resp = await fetch('/health');
+                const data = await resp.json();
+                if (!resp.ok) {
+                    showBadges([{ label: 'Service', value: 'Health check failed', level: 'err' }]);
+                    return;
+                }
+
+                showBadges([
+                    {
+                        label: 'FFmpeg',
+                        value: data.ffmpeg.available ? 'Available' : 'Missing',
+                        level: data.ffmpeg.available ? 'ok' : 'warn',
+                    },
+                    {
+                        label: 'JS Runtime',
+                        value: data.js_runtime.available ? data.js_runtime.name : 'Missing',
+                        level: data.js_runtime.available ? 'ok' : 'warn',
+                    },
+                    {
+                        label: 'SQLite',
+                        value: data.sqlite.available ? 'Ready' : 'Error',
+                        level: data.sqlite.available ? 'ok' : 'err',
+                    },
+                    {
+                        label: 'API Status',
+                        value: data.status,
+                        level: data.status === 'ok' ? 'ok' : 'warn',
+                    },
+                ]);
+            } catch (err) {
+                showBadges([{ label: 'Service', value: 'Offline', level: 'err' }]);
+            }
+        }
+
+        function netOptions() {
+            const proxy = (document.getElementById('net-proxy').value || '').trim();
+            const cookies = (document.getElementById('net-cookies').value || '').trim();
+            return { proxy, cookies };
+        }
+
+    async function startDownloadJob(payload, mode) {
+      const resp = await fetch('/start-download', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = await resp.json();
+            if (!resp.ok) {
+                const req = data.request_id ? ` [request ${data.request_id}]` : '';
+                throw new Error((data.error || 'Unable to start download') + req);
+            }
+      pollJob(data.job_id, mode);
+    }
+
+    async function pollJob(jobId, mode) {
+      let wrap, text, fill;
+      if (mode === 'single') {
+        wrap = singleProgress;
+        text = singleProgressText;
+        fill = singleProgressFill;
+      } else if (mode === 'playlist') {
+        wrap = playlistProgress;
+        text = playlistProgressText;
+        fill = playlistProgressFill;
+      } else {
+        wrap = directProgress;
+        text = directProgressText;
+        fill = directProgressFill;
+      }
+
+      wrap.classList.remove('hidden');
+
+      const timer = setInterval(async () => {
+        try {
+          const resp = await fetch('/download-status/' + encodeURIComponent(jobId));
+          const state = await resp.json();
+          if (!resp.ok) throw new Error(state.error || 'Status check failed');
+
+          fill.style.width = Math.max(0, Math.min(100, state.progress_percent || 0)) + '%';
+          const retryNote = state.retry_count ? ` | retries ${state.retry_count}` : '';
+          text.textContent = `${state.status} | ${state.progress_percent.toFixed(1)}% | ${state.speed_text} | ETA ${state.eta_text}${retryNote} | ${state.detail}`;
+
+          if (state.status === 'completed') {
+            clearInterval(timer);
+            window.location.href = '/download-result/' + encodeURIComponent(jobId);
+          }
+          if (state.status === 'failed') {
+            clearInterval(timer);
+            text.textContent = 'Failed: ' + state.error;
+          }
+        } catch (err) {
+          clearInterval(timer);
+          text.textContent = 'Failed to poll status';
+        }
+      }, 1000);
+    }
+
+    function renderRows(url, rows) {
+      qualityBody.innerHTML = '';
+      for (const row of rows) {
+        const tr = document.createElement('tr');
+        const quality = document.createElement('td');
+        const size = document.createElement('td');
+        const action = document.createElement('td');
+        const btn = document.createElement('button');
+
+        quality.textContent = row.label;
+        size.textContent = row.size_text;
+        btn.textContent = 'Download';
+        btn.className = 'row-action';
+        btn.type = 'button';
+        btn.onclick = async () => {
+          singleProgressFill.style.width = '0%';
+          singleProgressText.textContent = 'Starting...';
+          await startDownloadJob({
+            mode: 'single',
+            url,
+            selector: row.selector,
+            label: row.label,
+                        ...netOptions(),
+          }, 'single');
+        };
+
+        action.appendChild(btn);
+        tr.appendChild(quality);
+        tr.appendChild(size);
+        tr.appendChild(action);
+        qualityBody.appendChild(tr);
+      }
+    }
+
+        function renderPlaylistRows(url, rows) {
+            playlistBody.innerHTML = '';
+            for (const row of rows) {
+                const tr = document.createElement('tr');
+                const quality = document.createElement('td');
+                const perVideo = document.createElement('td');
+                const total = document.createElement('td');
+                const action = document.createElement('td');
+                const btn = document.createElement('button');
+
+                quality.textContent = row.label;
+                perVideo.textContent = row.size_text;
+                total.textContent = row.total_size_text || 'Unknown';
+                btn.textContent = 'Download ZIP';
+                btn.className = 'row-action';
+                btn.type = 'button';
+                btn.onclick = async () => {
+                    playlistProgressFill.style.width = '0%';
+                    playlistProgressText.textContent = 'Starting...';
+                    await startDownloadJob({
+                        mode: 'playlist',
+                        url,
+                        selector: row.selector,
+                        label: row.label,
+                        ...netOptions(),
+                    }, 'playlist');
+                };
+
+                action.appendChild(btn);
+                tr.appendChild(quality);
+                tr.appendChild(perVideo);
+                tr.appendChild(total);
+                tr.appendChild(action);
+                playlistBody.appendChild(tr);
+            }
+        }
+
+        function renderDirectRows(url, rows) {
+            directBody.innerHTML = '';
+            for (const row of rows) {
+                const tr = document.createElement('tr');
+                const quality = document.createElement('td');
+                const size = document.createElement('td');
+                const action = document.createElement('td');
+                const btn = document.createElement('button');
+
+                quality.textContent = row.label;
+                size.textContent = row.size_text;
+                btn.textContent = 'Download';
+                btn.className = 'row-action';
+                btn.type = 'button';
+                btn.onclick = async () => {
+                    directProgressFill.style.width = '0%';
+                    directProgressText.textContent = 'Starting...';
+                    await startDownloadJob({
+                        mode: 'direct',
+                        url,
+                        selector: row.selector,
+                        label: row.label,
+                        ...netOptions(),
+                    }, 'direct');
+                };
+
+                action.appendChild(btn);
+                tr.appendChild(quality);
+                tr.appendChild(size);
+                tr.appendChild(action);
+                directBody.appendChild(tr);
+            }
+        }
+
+    qualityForm.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      qualityWrap.classList.add('hidden');
+      qualityInfo.textContent = 'Loading available qualities...';
+      const url = document.getElementById('video-url').value;
+
+      try {
+        const resp = await fetch('/qualities', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ url, ...netOptions() })
+        });
+        const data = await resp.json();
+
+        if (!resp.ok) {
+                    const req = data.request_id ? ` [request ${data.request_id}]` : '';
+                    qualityInfo.textContent = (data.error || 'Unable to read quality list') + req;
+          return;
+        }
+
+        qualityInfo.textContent = data.title + ' | ' + data.platform;
+        renderRows(url, data.qualities);
+        qualityWrap.classList.remove('hidden');
+      } catch (err) {
+        qualityInfo.textContent = 'Request failed. Please try again.';
+      }
+    });
+
+    playlistForm.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const url = document.getElementById('playlist-url').value;
+            playlistWrap.classList.add('hidden');
+            playlistInfo.textContent = 'Loading playlist quality options...';
+      try {
+                const resp = await fetch('/playlist-qualities', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ url, ...netOptions() })
+                });
+                const data = await resp.json();
+                if (!resp.ok) {
+                    const req = data.request_id ? ` [request ${data.request_id}]` : '';
+                    playlistInfo.textContent = (data.error || 'Unable to read playlist quality list') + req;
+                    return;
+                }
+
+                const countInfo = data.entry_count ? ` | ${data.entry_count} videos` : '';
+                playlistInfo.textContent = `${data.title}${countInfo}`;
+                renderPlaylistRows(url, data.qualities);
+                playlistWrap.classList.remove('hidden');
+      } catch (err) {
+                playlistInfo.textContent = 'Request failed. Please try again.';
+      }
+    });
+
+    directForm.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const url = document.getElementById('direct-url').value;
+            directWrap.classList.add('hidden');
+            directInfo.textContent = 'Loading direct-link quality options...';
+      try {
+                const resp = await fetch('/direct-qualities', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ url, ...netOptions() })
+                });
+                const data = await resp.json();
+                if (!resp.ok) {
+                                        const req = data.request_id ? ` [request ${data.request_id}]` : '';
+                                        directInfo.textContent = (data.error || 'Unable to read direct quality list') + req;
+                    return;
+                }
+
+                                const warning = data.warning ? ` | ${data.warning}` : '';
+                                directInfo.textContent = `${data.title}${warning}`;
+                renderDirectRows(url, data.qualities);
+                directWrap.classList.remove('hidden');
+      } catch (err) {
+                directInfo.textContent = 'Request failed. Please try again.';
+      }
+    });
+
+        loadHealth();
+  </script>
+</body>
+</html>
+"""
+
+
+def resolve_ffmpeg_location() -> str | None:
+    system_ffmpeg = shutil.which("ffmpeg")
+    if system_ffmpeg:
+        return system_ffmpeg
+    try:
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return None
+
+
+def platform_name(url: str) -> str | None:
+    host = (urlparse(url).netloc or "").lower()
+    if "youtube.com" in host or "youtu.be" in host:
+        return "YouTube"
+    if "facebook.com" in host or "fb.watch" in host:
+        return "Facebook"
+    if "instagram.com" in host:
+        return "Instagram"
+    if "tiktok.com" in host:
+        return "TikTok"
+    return None
+
+
+def safe_output_template() -> str:
+    return "%(title).180B [%(id)s].%(ext)s"
+
+
+def format_size(value: int | float | None) -> str:
+    if not value or value <= 0:
+        return "Unknown"
+    units = ["B", "KB", "MB", "GB", "TB"]
+    size = float(value)
+    idx = 0
+    while size >= 1024 and idx < len(units) - 1:
+        size /= 1024
+        idx += 1
+    return f"{size:.2f} {units[idx]}"
+
+
+def format_speed(value: int | float | None) -> str:
+    if not value or value <= 0:
+        return "0 B/s"
+    units = ["B/s", "KB/s", "MB/s", "GB/s"]
+    speed = float(value)
+    idx = 0
+    while speed >= 1024 and idx < len(units) - 1:
+        speed /= 1024
+        idx += 1
+    return f"{speed:.2f} {units[idx]}"
+
+
+def format_eta(seconds: int | float | None) -> str:
+    if seconds is None or seconds < 0:
+        return "--"
+    secs = int(seconds)
+    mins, sec = divmod(secs, 60)
+    hrs, mins = divmod(mins, 60)
+    if hrs:
+        return f"{hrs:02d}:{mins:02d}:{sec:02d}"
+    return f"{mins:02d}:{sec:02d}"
+
+
+def ensure_valid_url(url: str) -> tuple[str, str]:
+    normalized = url.strip()
+    if not normalized or not re.match(r"^https?://", normalized, flags=re.IGNORECASE):
+        raise ValueError("Please provide a valid URL that starts with http:// or https://")
+    platform = platform_name(normalized)
+    if not platform:
+        raise ValueError("Unsupported URL. Use YouTube, Facebook, Instagram, or TikTok links.")
+    return normalized, platform
+
+
+def ensure_http_url(url: str) -> str:
+    normalized = url.strip()
+    if not normalized or not re.match(r"^https?://", normalized, flags=re.IGNORECASE):
+        raise ValueError("Please provide a valid URL that starts with http:// or https://")
+    return normalized
+
+
+def sanitize_name(value: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._ -]+", "", value).strip()
+    return cleaned or "download"
+
+
+def build_options(
+    output_template: str,
+    cookies_file: str | None,
+    proxy_url: str | None,
+    playlist_mode: bool,
+    selector: str | None = None,
+    progress_hook=None,
+) -> dict:
+    ffmpeg_location = resolve_ffmpeg_location()
+
+    # Many sites aggressively block non-browser TLS/HTTP fingerprints.
+    browser_headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/126.0.0.0 Safari/537.36"
+        ),
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+
+    options = {
+        "format": selector or "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+        "outtmpl": output_template,
+        "noplaylist": not playlist_mode,
+        "merge_output_format": "mp4",
+        "postprocessors": [{"key": "FFmpegVideoRemuxer", "preferedformat": "mp4"}],
+        "concurrent_fragment_downloads": 8,
+        "retries": 30,
+        "fragment_retries": 30,
+        "extractor_retries": 5,
+        "socket_timeout": 45,
+        # Force IPv4 to avoid unstable IPv6/TLS handshake paths on some networks.
+        "source_address": "0.0.0.0",
+        "http_headers": browser_headers,
+        "sleep_interval_requests": 1,
+        "http_chunk_size": 10 * 1024 * 1024,
+        "continuedl": True,
+        "overwrites": False,
+        "quiet": False,
+    }
+    if progress_hook:
+        options["progress_hooks"] = [progress_hook]
+
+    if cookies_file:
+        options["cookiefile"] = cookies_file
+    if proxy_url:
+        options["proxy"] = proxy_url
+    if ffmpeg_location:
+        options["ffmpeg_location"] = ffmpeg_location
+
+    aria2_path = shutil.which("aria2c")
+    if aria2_path:
+        options["external_downloader"] = "aria2c"
+        options["external_downloader_args"] = [
+            "-x16",
+            "-s16",
+            "-k1M",
+            "--file-allocation=none",
+            "--summary-interval=0",
+        ]
+
+    return options
+
+
+def _cleanup_path(path: Path) -> None:
+    try:
+        if path.is_dir():
+            shutil.rmtree(path, ignore_errors=True)
+        elif path.exists():
+            path.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+def _post_download_files(base_dir: Path) -> list[Path]:
+    valid_ext = {".mp4", ".mkv", ".webm", ".mov", ".m4a", ".mp3"}
+    files: list[Path] = []
+    for path in base_dir.rglob("*"):
+        if not path.is_file():
+            continue
+        if path.suffix.lower() == ".part":
+            continue
+        if path.suffix.lower() in valid_ext:
+            files.append(path)
+    files.sort(key=lambda p: p.stat().st_mtime)
+    return files
+
+
+def _size_for_format(fmt: dict, duration: int | float | None) -> int | None:
+    for key in ("filesize", "filesize_approx"):
+        val = fmt.get(key)
+        if isinstance(val, (int, float)) and val > 0:
+            return int(val)
+    tbr = fmt.get("tbr")
+    if isinstance(tbr, (int, float)) and tbr > 0 and duration:
+        return int((float(tbr) * 1000.0 / 8.0) * float(duration))
+    return None
+
+
+def _extract_title(info: dict | None, fallback: str = "download") -> str:
+    if not info:
+        return fallback
+
+    title = info.get("title")
+    if isinstance(title, str) and title.strip():
+        return title.strip()
+
+    entries = info.get("entries")
+    if isinstance(entries, list) and entries:
+        first = entries[0]
+        if isinstance(first, dict):
+            entry_title = first.get("title")
+            if isinstance(entry_title, str) and entry_title.strip():
+                return entry_title.strip()
+
+    return fallback
+
+
+def _build_mp4_quality_rows(formats: list, duration: int | float | None) -> list[dict]:
+    audio_pool = [
+        f
+        for f in formats
+        if f.get("vcodec") == "none" and f.get("acodec") != "none" and f.get("format_id")
+    ]
+    best_audio = max(audio_pool, key=lambda x: x.get("abr") or x.get("tbr") or 0, default=None)
+    best_audio_size = _size_for_format(best_audio or {}, duration)
+
+    by_height: dict[int, dict] = {}
+    for fmt in formats:
+        height = fmt.get("height")
+        if not isinstance(height, int) or height <= 0:
+            continue
+        if not fmt.get("format_id") or fmt.get("vcodec") == "none":
+            continue
+
+        ext = (fmt.get("ext") or "").lower()
+        has_audio = fmt.get("acodec") not in (None, "none")
+        if ext != "mp4":
+            continue
+
+        video_size = _size_for_format(fmt, duration)
+        selector = str(fmt.get("format_id"))
+        total_size = video_size
+        label = f"{height}p MP4"
+
+        if not has_audio:
+            if best_audio and best_audio.get("format_id"):
+                selector = f"{fmt['format_id']}+{best_audio['format_id']}"
+                audio_size = best_audio_size or 0
+                total_size = (video_size or 0) + audio_size if (video_size or audio_size) else None
+                label = f"{height}p MP4 (video+audio merge)"
+            else:
+                continue
+
+        score = float(fmt.get("tbr") or 0)
+        existing = by_height.get(height)
+        if not existing or score > existing["_score"]:
+            by_height[height] = {
+                "label": label,
+                "selector": selector,
+                "size_bytes": total_size,
+                "size_text": format_size(total_size),
+                "_score": score,
+            }
+
+    return [
+        {
+            "label": data["label"],
+            "selector": data["selector"],
+            "size_bytes": data["size_bytes"],
+            "size_text": data["size_text"],
+        }
+        for _, data in sorted(by_height.items(), key=lambda item: item[0], reverse=True)
+    ]
+
+
+def _build_fallback_quality_rows(formats: list, duration: int | float | None, max_rows: int = 8) -> list[dict]:
+    # Fallback path for direct links that don't expose MP4+height variants.
+    candidates: list[dict] = []
+    seen: set[str] = set()
+    preferred_ext = {"mp4", "m4v", "mov", "mkv", "webm", "flv", "avi"}
+
+    for fmt in formats:
+        format_id = fmt.get("format_id")
+        if not format_id:
+            continue
+        if fmt.get("vcodec") in (None, "none"):
+            continue
+
+        ext = str(fmt.get("ext") or "").lower()
+        if ext and ext not in preferred_ext:
+            continue
+
+        height = fmt.get("height")
+        note = str(fmt.get("format_note") or "").strip()
+        tbr = fmt.get("tbr")
+
+        if isinstance(height, int) and height > 0:
+            label = f"{height}p {ext.upper() if ext else 'video'}"
+        elif note:
+            label = f"{note} {ext.upper() if ext else 'video'}".strip()
+        else:
+            label = f"Format {format_id} {ext.upper() if ext else 'video'}".strip()
+
+        size_bytes = _size_for_format(fmt, duration)
+        score = float(tbr or 0)
+
+        key = str(format_id)
+        if key in seen:
+            continue
+        seen.add(key)
+
+        candidates.append(
+            {
+                "label": label,
+                "selector": key,
+                "size_bytes": size_bytes,
+                "size_text": format_size(size_bytes),
+                "_score": score,
+            }
+        )
+
+    candidates.sort(key=lambda item: item.get("_score", 0), reverse=True)
+    trimmed = candidates[:max_rows]
+    return [
+        {
+            "label": row["label"],
+            "selector": row["selector"],
+            "size_bytes": row["size_bytes"],
+            "size_text": row["size_text"],
+        }
+        for row in trimmed
+    ]
+
+
+def _friendly_extract_error(exc: Exception) -> str:
+    msg = str(exc) or "Unknown download error"
+    lowered = msg.lower()
+    if any(token in lowered for token in ("timed out", "timeout", "10054", "forcibly closed", "handshake")):
+        return "Network/TLS connection failed while reading this link. Try adding cookies.txt, a proxy, or retry in a few moments."
+    if "unsupported url" in lowered or "no suitable extractor" in lowered:
+        return "This URL is not supported by the extractor for quality listing. You can still try direct download with Best available."
+    if "private" in lowered or "login" in lowered or "sign in" in lowered:
+        return "This video appears to require authentication. Add cookies.txt from your browser and try again."
+    return msg
+
+
+def update_job(job_id: str, **kwargs) -> None:
+    with JOBS_LOCK:
+        job = JOBS.get(job_id)
+        if not job:
+            return
+        for key, value in kwargs.items():
+            setattr(job, key, value)
+        persist_job(job)
+
+
+def extract_quality_options(url: str, cookies_file: str | None = None, proxy_url: str | None = None) -> dict:
+    normalized, platform = ensure_valid_url(url)
+
+    browser_headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/126.0.0.0 Safari/537.36"
+        ),
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+
+    info_opts = {
+        "quiet": True,
+        "noplaylist": True,
+        "retries": 20,
+        "extractor_retries": 5,
+        "socket_timeout": 45,
+        "source_address": "0.0.0.0",
+        "http_headers": browser_headers,
+        "sleep_interval_requests": 1,
+    }
+    if cookies_file:
+        info_opts["cookiefile"] = cookies_file
+    if proxy_url:
+        info_opts["proxy"] = proxy_url
+
+    with YoutubeDL(info_opts) as ydl:
+        info = ydl.extract_info(normalized, download=False)
+
+    title = str(info.get("title") or "Unknown title")
+    duration = info.get("duration")
+    formats = info.get("formats") or []
+    qualities = _build_mp4_quality_rows(formats, duration)
+
+    if not qualities:
+        raise RuntimeError("No MP4 quality formats were found for this video.")
+
+    return {"url": normalized, "platform": platform, "title": title, "qualities": qualities}
+
+
+def extract_direct_quality_options(url: str, cookies_file: str | None = None, proxy_url: str | None = None) -> dict:
+    normalized = ensure_http_url(url)
+
+    browser_headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/126.0.0.0 Safari/537.36"
+        ),
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+
+    info_opts = {
+        "quiet": True,
+        "noplaylist": True,
+        "retries": 20,
+        "extractor_retries": 5,
+        "socket_timeout": 45,
+        "source_address": "0.0.0.0",
+        "http_headers": browser_headers,
+        "sleep_interval_requests": 1,
+    }
+    if cookies_file:
+        info_opts["cookiefile"] = cookies_file
+    if proxy_url:
+        info_opts["proxy"] = proxy_url
+
+    try:
+        with YoutubeDL(info_opts) as ydl:
+            info = ydl.extract_info(normalized, download=False)
+    except Exception as exc:
+        # Return a safe best-only row so users can still try download even if metadata probing fails.
+        return {
+            "url": normalized,
+            "title": "Unknown title",
+            "warning": _friendly_extract_error(exc),
+            "qualities": [
+                {
+                    "label": "Best available (auto)",
+                    "selector": "bestvideo*+bestaudio/best",
+                    "size_bytes": None,
+                    "size_text": "Unknown",
+                }
+            ],
+        }
+
+    title = str(info.get("title") or "Unknown title")
+    duration = info.get("duration")
+    formats = info.get("formats") or []
+    qualities = _build_mp4_quality_rows(formats, duration)
+
+    if not qualities:
+        qualities = _build_fallback_quality_rows(formats, duration)
+
+    if not qualities:
+        # Final fallback: always provide an automatic best selector.
+        qualities = [
+            {
+                "label": "Best available (auto)",
+                "selector": "bestvideo*+bestaudio/best",
+                "size_bytes": None,
+                "size_text": "Unknown",
+            }
+        ]
+
+    return {"url": normalized, "title": title, "qualities": qualities}
+
+
+def extract_playlist_quality_options(url: str, cookies_file: str | None = None, proxy_url: str | None = None) -> dict:
+    normalized, platform = ensure_valid_url(url)
+
+    browser_headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/126.0.0.0 Safari/537.36"
+        ),
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+
+    info_opts = {
+        "quiet": True,
+        "noplaylist": False,
+        "retries": 20,
+        "extractor_retries": 5,
+        "socket_timeout": 45,
+        "source_address": "0.0.0.0",
+        "http_headers": browser_headers,
+        "sleep_interval_requests": 1,
+    }
+    if cookies_file:
+        info_opts["cookiefile"] = cookies_file
+    if proxy_url:
+        info_opts["proxy"] = proxy_url
+
+    with YoutubeDL(info_opts) as ydl:
+        info = ydl.extract_info(normalized, download=False)
+
+    title = str(info.get("title") or "Unknown playlist")
+    entries = info.get("entries") if isinstance(info.get("entries"), list) else []
+    entry_count = len(entries)
+    first_entry = next((entry for entry in entries if isinstance(entry, dict) and entry.get("formats")), None)
+    if not first_entry:
+        raise RuntimeError("Could not read playlist quality formats. Try a public playlist URL.")
+
+    duration = first_entry.get("duration")
+    formats = first_entry.get("formats") or []
+    qualities = _build_mp4_quality_rows(formats, duration)
+    if not qualities:
+        raise RuntimeError("No MP4 quality formats were found for this playlist.")
+
+    for row in qualities:
+        total_size = None
+        if isinstance(row.get("size_bytes"), int) and entry_count > 0:
+            total_size = int(row["size_bytes"]) * entry_count
+        row["total_size_text"] = format_size(total_size)
+
+    return {
+        "url": normalized,
+        "platform": platform,
+        "title": title,
+        "entry_count": entry_count,
+        "qualities": qualities,
+    }
+
+
+def run_single_job(
+    job_id: str,
+    url: str,
+    selector: str,
+    label: str,
+    cookies_file: str | None,
+    proxy_url: str | None,
+) -> None:
+    try:
+        normalized, _ = ensure_valid_url(url)
+        temp_dir = Path(tempfile.mkdtemp(prefix="pulse_single_"))
+        update_job(job_id, temp_dir=str(temp_dir), status="downloading", detail="Starting download")
+
+        def progress_hook(entry: dict) -> None:
+            status = entry.get("status")
+            if status == "downloading":
+                total = entry.get("total_bytes") or entry.get("total_bytes_estimate") or 0
+                done = entry.get("downloaded_bytes") or 0
+                percent = (float(done) / float(total) * 100.0) if total else 0.0
+                update_job(
+                    job_id,
+                    status="downloading",
+                    progress_percent=max(0.0, min(98.0, percent)),
+                    speed_text=format_speed(entry.get("speed")),
+                    eta_text=format_eta(entry.get("eta")),
+                    detail=Path(str(entry.get("filename", ""))).name or "Downloading...",
+                )
+            elif status == "finished":
+                update_job(
+                    job_id,
+                    status="processing",
+                    progress_percent=99.0,
+                    speed_text="0 B/s",
+                    eta_text="00:00",
+                    detail="Merging streams",
+                )
+
+        output_template = str(temp_dir / safe_output_template())
+        options = build_options(
+            output_template,
+            cookies_file,
+            proxy_url,
+            playlist_mode=False,
+            selector=selector,
+            progress_hook=progress_hook,
+        )
+
+        with YoutubeDL(options) as ydl:
+            info = ydl.extract_info(normalized, download=True)
+
+        files = _post_download_files(temp_dir)
+        if not files:
+            raise RuntimeError("No downloadable output file was produced.")
+
+        final_file = files[-1]
+        video_title = _extract_title(info, fallback=label)
+        safe_label = sanitize_name(video_title)
+        ext = final_file.suffix or ".mp4"
+        download_name = f"{safe_label}{ext}"
+
+        update_job(
+            job_id,
+            status="completed",
+            progress_percent=100.0,
+            speed_text="0 B/s",
+            eta_text="00:00",
+            detail="Ready for browser download",
+            artifact_path=str(final_file),
+            download_name=download_name,
+        )
+    except Exception as exc:
+        update_job(job_id, status="failed", error=str(exc), detail="Failed")
+
+
+def run_playlist_job(
+    job_id: str,
+    url: str,
+    selector: str,
+    cookies_file: str | None,
+    proxy_url: str | None,
+) -> None:
+    try:
+        normalized, _ = ensure_valid_url(url)
+        temp_dir = Path(tempfile.mkdtemp(prefix="pulse_playlist_"))
+        update_job(job_id, temp_dir=str(temp_dir), status="downloading", detail="Starting playlist download")
+
+        def progress_hook(entry: dict) -> None:
+            status = entry.get("status")
+            if status == "downloading":
+                total = entry.get("total_bytes") or entry.get("total_bytes_estimate") or 0
+                done = entry.get("downloaded_bytes") or 0
+                file_percent = (float(done) / float(total) * 100.0) if total else 0.0
+                info = entry.get("info_dict", {})
+                item_idx = int(info.get("playlist_index") or 1)
+                item_total = int(info.get("n_entries") or 1)
+                overall = ((item_idx - 1) + (file_percent / 100.0)) / max(1, item_total) * 100.0
+                update_job(
+                    job_id,
+                    status="downloading",
+                    progress_percent=max(0.0, min(98.0, overall)),
+                    speed_text=format_speed(entry.get("speed")),
+                    eta_text=format_eta(entry.get("eta")),
+                    detail=f"Item {item_idx}/{item_total}: {Path(str(entry.get('filename', ''))).name}",
+                )
+            elif status == "finished":
+                update_job(
+                    job_id,
+                    status="processing",
+                    progress_percent=99.0,
+                    speed_text="0 B/s",
+                    eta_text="00:00",
+                    detail="Packaging ZIP",
+                )
+
+        output_template = str(temp_dir / safe_output_template())
+        options = build_options(
+            output_template,
+            cookies_file,
+            proxy_url,
+            playlist_mode=True,
+            selector=selector,
+            progress_hook=progress_hook,
+        )
+
+        with YoutubeDL(options) as ydl:
+            info = ydl.extract_info(normalized, download=True)
+
+        media_files = _post_download_files(temp_dir)
+        if not media_files:
+            raise RuntimeError("No playlist media files were produced.")
+
+        playlist_title = _extract_title(info, fallback="playlist_download")
+        zip_path = temp_dir / f"{sanitize_name(playlist_title)}.zip"
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for file_path in media_files:
+                zf.write(file_path, arcname=file_path.name)
+
+        update_job(
+            job_id,
+            status="completed",
+            progress_percent=100.0,
+            speed_text="0 B/s",
+            eta_text="00:00",
+            detail="Ready for browser download",
+            artifact_path=str(zip_path),
+            download_name=zip_path.name,
+        )
+    except Exception as exc:
+        update_job(job_id, status="failed", error=str(exc), detail="Failed")
+
+
+def run_direct_job(
+    job_id: str,
+    url: str,
+    selector: str,
+    label: str,
+    cookies_file: str | None,
+    proxy_url: str | None,
+) -> None:
+    try:
+        normalized = ensure_http_url(url)
+        chosen_selector = selector or "bestvideo*+bestaudio/best"
+        temp_dir = Path(tempfile.mkdtemp(prefix="pulse_direct_"))
+        update_job(job_id, temp_dir=str(temp_dir), status="downloading", detail="Starting direct link download")
+
+        def progress_hook(entry: dict) -> None:
+            status = entry.get("status")
+            if status == "downloading":
+                total = entry.get("total_bytes") or entry.get("total_bytes_estimate") or 0
+                done = entry.get("downloaded_bytes") or 0
+                percent = (float(done) / float(total) * 100.0) if total else 0.0
+                update_job(
+                    job_id,
+                    status="downloading",
+                    progress_percent=max(0.0, min(98.0, percent)),
+                    speed_text=format_speed(entry.get("speed")),
+                    eta_text=format_eta(entry.get("eta")),
+                    detail=Path(str(entry.get("filename", ""))).name or "Downloading...",
+                )
+            elif status == "finished":
+                update_job(
+                    job_id,
+                    status="processing",
+                    progress_percent=99.0,
+                    speed_text="0 B/s",
+                    eta_text="00:00",
+                    detail="Finalizing file",
+                )
+
+        output_template = str(temp_dir / safe_output_template())
+        options = build_options(
+            output_template,
+            cookies_file,
+            proxy_url,
+            playlist_mode=False,
+            selector=chosen_selector,
+            progress_hook=progress_hook,
+        )
+
+        try:
+            with YoutubeDL(options) as ydl:
+                info = ydl.extract_info(normalized, download=True)
+        except Exception as first_exc:
+            first_msg = str(first_exc).lower()
+            if any(token in first_msg for token in ("10054", "handshake", "timed out", "forcibly closed")):
+                LOGGER.warning(
+                    "direct_retry request_id=%s job_id=%s reason=%s",
+                    _request_id(),
+                    job_id,
+                    str(first_exc),
+                )
+                update_job(
+                    job_id,
+                    status="retrying",
+                    detail="Connection reset detected. Retrying with compatibility mode...",
+                    speed_text="0 B/s",
+                    eta_text="--",
+                    retry_count=1,
+                )
+                fallback = dict(options)
+                fallback["force_generic_extractor"] = True
+                fallback["nocheckcertificate"] = True
+                fallback["socket_timeout"] = 90
+                fallback["concurrent_fragment_downloads"] = 1
+                fallback["http_chunk_size"] = 0
+                with YoutubeDL(fallback) as ydl:
+                    info = ydl.extract_info(normalized, download=True)
+            else:
+                raise
+
+        files = _post_download_files(temp_dir)
+        if not files:
+            raise RuntimeError("No downloadable output file was produced.")
+
+        final_file = files[-1]
+        video_title = _extract_title(info, fallback=label)
+        safe_label = sanitize_name(video_title)
+        ext = final_file.suffix or ".mp4"
+        download_name = f"{safe_label}{ext}"
+
+        update_job(
+            job_id,
+            status="completed",
+            progress_percent=100.0,
+            speed_text="0 B/s",
+            eta_text="00:00",
+            detail="Ready for browser download",
+            artifact_path=str(final_file),
+            download_name=download_name,
+        )
+    except Exception as exc:
+        update_job(job_id, status="failed", error=str(exc), detail="Failed")
+
+
+@APP.route("/", methods=["GET"])
+def index() -> str:
+    return render_template_string(HTML_TEMPLATE)
+
+
+@APP.route("/health", methods=["GET"])
+def health() -> Response:
+    ffmpeg_ok = resolve_ffmpeg_location() is not None
+    js_runtime = detect_js_runtime()
+    db_ok = True
+    db_error = ""
+    try:
+        with _db_connect() as conn:
+            conn.execute("SELECT 1")
+    except Exception as exc:
+        db_ok = False
+        db_error = str(exc)
+
+    return jsonify(
+        {
+            "request_id": _request_id(),
+            "status": "ok" if db_ok else "degraded",
+            "ffmpeg": {"available": ffmpeg_ok},
+            "js_runtime": {"available": bool(js_runtime), "name": js_runtime or "none"},
+            "sqlite": {"available": db_ok, "error": db_error},
+        }
+    )
+
+
+@APP.route("/qualities", methods=["POST"])
+def qualities() -> Response:
+    payload = request.get_json(silent=True) or {}
+    url = str(payload.get("url", ""))
+    proxy_url = str(payload.get("proxy", "") or "").strip() or None
+    cookies_file = str(payload.get("cookies", "") or "").strip() or None
+    try:
+        if cookies_file and not os.path.isfile(cookies_file):
+            return _json_error("Cookies file path not found", 400)
+        result = extract_quality_options(url, cookies_file=cookies_file, proxy_url=proxy_url)
+        result["request_id"] = _request_id()
+        return jsonify(result)
+    except Exception as exc:
+        LOGGER.exception("qualities_failed request_id=%s", _request_id())
+        return _json_error(str(exc), 400)
+
+
+@APP.route("/direct-qualities", methods=["POST"])
+def direct_qualities() -> Response:
+    payload = request.get_json(silent=True) or {}
+    url = str(payload.get("url", ""))
+    proxy_url = str(payload.get("proxy", "") or "").strip() or None
+    cookies_file = str(payload.get("cookies", "") or "").strip() or None
+    try:
+        if cookies_file and not os.path.isfile(cookies_file):
+            return _json_error("Cookies file path not found", 400)
+        result = extract_direct_quality_options(url, cookies_file=cookies_file, proxy_url=proxy_url)
+        result["request_id"] = _request_id()
+        return jsonify(result)
+    except Exception as exc:
+        LOGGER.exception("direct_qualities_failed request_id=%s", _request_id())
+        return _json_error(str(exc), 400)
+
+
+@APP.route("/playlist-qualities", methods=["POST"])
+def playlist_qualities() -> Response:
+    payload = request.get_json(silent=True) or {}
+    url = str(payload.get("url", ""))
+    proxy_url = str(payload.get("proxy", "") or "").strip() or None
+    cookies_file = str(payload.get("cookies", "") or "").strip() or None
+    try:
+        if cookies_file and not os.path.isfile(cookies_file):
+            return _json_error("Cookies file path not found", 400)
+        result = extract_playlist_quality_options(url, cookies_file=cookies_file, proxy_url=proxy_url)
+        result["request_id"] = _request_id()
+        return jsonify(result)
+    except Exception as exc:
+        LOGGER.exception("playlist_qualities_failed request_id=%s", _request_id())
+        return _json_error(str(exc), 400)
+
+
+@APP.route("/start-download", methods=["POST"])
+def start_download() -> Response:
+    payload = request.get_json(silent=True) or {}
+    mode = str(payload.get("mode", "single"))
+    url = str(payload.get("url", ""))
+    selector = str(payload.get("selector", ""))
+    label = str(payload.get("label", "video"))
+    proxy_url = str(payload.get("proxy", "") or "").strip() or None
+    cookies_file = str(payload.get("cookies", "") or "").strip() or None
+
+    if mode not in {"single", "playlist", "direct"}:
+        return _json_error("Invalid mode", 400)
+
+    try:
+        if cookies_file and not os.path.isfile(cookies_file):
+            return _json_error("Cookies file path not found", 400)
+        if mode == "direct":
+            ensure_http_url(url)
+        else:
+            ensure_valid_url(url)
+    except Exception as exc:
+        return _json_error(str(exc), 400)
+
+    if mode in {"single", "playlist"} and not selector:
+        return _json_error("Missing quality selector", 400)
+
+    job_id = uuid.uuid4().hex[:12]
+    job = DownloadJob(job_id=job_id, mode=mode)
+    with JOBS_LOCK:
+        JOBS[job_id] = job
+        persist_job(job)
+
+    if mode == "single":
+        thread = threading.Thread(
+            target=run_single_job,
+            args=(job_id, url, selector, label, cookies_file, proxy_url),
+            daemon=True,
+        )
+    elif mode == "direct":
+        thread = threading.Thread(
+            target=run_direct_job,
+            args=(job_id, url, selector, label, cookies_file, proxy_url),
+            daemon=True,
+        )
+    else:
+        thread = threading.Thread(
+            target=run_playlist_job,
+            args=(job_id, url, selector, cookies_file, proxy_url),
+            daemon=True,
+        )
+    thread.start()
+
+    LOGGER.info("job_created request_id=%s job_id=%s mode=%s", _request_id(), job_id, mode)
+    return jsonify({"job_id": job_id, "request_id": _request_id()})
+
+
+@APP.route("/download-status/<job_id>", methods=["GET"])
+def download_status(job_id: str) -> Response:
+    with JOBS_LOCK:
+        job = JOBS.get(job_id)
+    if not job:
+        job = load_job_from_db(job_id)
+        if not job:
+            return _json_error("Job not found", 404)
+    if job:
+        payload = {
+            "job_id": job.job_id,
+            "mode": job.mode,
+            "status": job.status,
+            "progress_percent": job.progress_percent,
+            "speed_text": job.speed_text,
+            "eta_text": job.eta_text,
+            "detail": job.detail,
+            "error": job.error,
+            "retry_count": job.retry_count,
+            "request_id": _request_id(),
+        }
+    return jsonify(payload)
+
+
+@APP.route("/download-result/<job_id>", methods=["GET"])
+def download_result(job_id: str) -> Response:
+    with JOBS_LOCK:
+        job = JOBS.get(job_id)
+        if not job:
+            return _json_error("Job not found", 404)
+        if job.status != "completed" or not job.artifact_path:
+            return _json_error("Result not ready", 409)
+        artifact_path = Path(job.artifact_path)
+        download_name = job.download_name or artifact_path.name
+        temp_dir = Path(job.temp_dir) if job.temp_dir else None
+
+    if not artifact_path.exists() or not artifact_path.is_file():
+        return _json_error("Result file missing", 410)
+
+    response = send_file(artifact_path, as_attachment=True, download_name=download_name)
+
+    @response.call_on_close
+    def _cleanup() -> None:
+        if temp_dir:
+            _cleanup_path(temp_dir)
+        with JOBS_LOCK:
+            JOBS.pop(job_id, None)
+
+    return response
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Cross-device downloader app for YouTube, Facebook, Instagram, TikTok.")
+    parser.add_argument("url", nargs="?", help="Direct media URL to inspect qualities")
+    parser.add_argument("--serve", action="store_true", help="Run web UI so all devices can use it from browser")
+    parser.add_argument("--host", default="0.0.0.0", help="Host for web server (default: 0.0.0.0)")
+    parser.add_argument("--port", type=int, default=8080, help="Port for web server (default: 8080)")
+    args = parser.parse_args()
+
+    if args.serve or not args.url:
+        print(f"Starting web app on http://{args.host}:{args.port}")
+        APP.run(host=args.host, port=args.port, debug=False)
+        return 0
+
+    try:
+        result = extract_quality_options(args.url)
+        print("Available qualities:")
+        print(json.dumps(result, indent=2))
+    except Exception as exc:
+        print(f"Failed: {exc}", file=sys.stderr)
+        return 1
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
