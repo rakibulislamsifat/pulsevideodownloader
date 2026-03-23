@@ -279,6 +279,16 @@ def _yt_dlp_version() -> str:
         return "unknown"
 
 
+def _resolve_proxy_url(user_proxy: str | None) -> str | None:
+    # Priority: user-supplied > environment variable > None
+    if user_proxy and (user_proxy := user_proxy.strip()):
+        return user_proxy
+    env_proxy = (os.getenv("PULSEDROP_PROXY") or "").strip()
+    if env_proxy:
+        return env_proxy
+    return None
+
+
 init_db()
 
 
@@ -1946,6 +1956,7 @@ def health() -> Response:
     ffmpeg_ok = resolve_ffmpeg_location() is not None
     js_runtime = detect_js_runtime()
     cookies_env = _cookie_env_health()
+    proxy_configured = _resolve_proxy_url(None) is not None
     db_ok = True
     db_error = ""
     try:
@@ -1964,6 +1975,7 @@ def health() -> Response:
             "js_runtime": {"available": bool(js_runtime), "name": js_runtime or "none"},
             "cookies_env": cookies_env,
             "sqlite": {"available": db_ok, "error": db_error},
+            "proxy": {"configured": proxy_configured, "note": "Set PULSEDROP_PROXY env var or pass 'proxy' in request body"},
         }
     )
 
@@ -1972,7 +1984,8 @@ def health() -> Response:
 def qualities() -> Response:
     payload = request.get_json(silent=True) or {}
     url = str(payload.get("url", ""))
-    proxy_url = str(payload.get("proxy", "") or "").strip() or None
+    user_proxy = str(payload.get("proxy", "") or "").strip() or None
+    proxy_url = _resolve_proxy_url(user_proxy)
     raw_cookies_file = str(payload.get("cookies", "") or "").strip() or None
     try:
         cookies_file = _resolve_cookie_file(raw_cookies_file)
@@ -1988,7 +2001,8 @@ def qualities() -> Response:
 def direct_qualities() -> Response:
     payload = request.get_json(silent=True) or {}
     url = str(payload.get("url", ""))
-    proxy_url = str(payload.get("proxy", "") or "").strip() or None
+    user_proxy = str(payload.get("proxy", "") or "").strip() or None
+    proxy_url = _resolve_proxy_url(user_proxy)
     raw_cookies_file = str(payload.get("cookies", "") or "").strip() or None
     try:
         cookies_file = _resolve_cookie_file(raw_cookies_file)
@@ -2004,7 +2018,8 @@ def direct_qualities() -> Response:
 def playlist_qualities() -> Response:
     payload = request.get_json(silent=True) or {}
     url = str(payload.get("url", ""))
-    proxy_url = str(payload.get("proxy", "") or "").strip() or None
+    user_proxy = str(payload.get("proxy", "") or "").strip() or None
+    proxy_url = _resolve_proxy_url(user_proxy)
     raw_cookies_file = str(payload.get("cookies", "") or "").strip() or None
     try:
         cookies_file = _resolve_cookie_file(raw_cookies_file)
