@@ -858,6 +858,15 @@ def sanitize_name(value: str) -> str:
     return cleaned or "download"
 
 
+def _youtube_extractor_args() -> dict:
+    # Try multiple YouTube clients because some hosted IPs are blocked on web-only client flows.
+    return {
+        "youtube": {
+            "player_client": ["android", "web", "tv_embedded"],
+        }
+    }
+
+
 def build_options(
     output_template: str,
     cookies_file: str | None,
@@ -900,6 +909,8 @@ def build_options(
         # Handle unavailable/volatile YouTube formats by allowing partially available formats
         "allow_unplayable_formats": True,
         "skip_unavailable_fragments": True,
+        "extractor_args": _youtube_extractor_args(),
+        "geo_bypass": True,
         # For playlists: skip entries that can't be downloaded instead of failing entire playlist
         "skip_unavailable_entries": True,
         # Ignore errors for individual entries
@@ -1225,6 +1236,8 @@ def extract_quality_options(url: str, cookies_file: str | None = None, proxy_url
         # Allow format extraction even if some formats are unavailable
         "allow_unplayable_formats": True,
         "skip_unavailable_fragments": True,
+        "extractor_args": _youtube_extractor_args(),
+        "geo_bypass": True,
     }
     if cookies_file:
         info_opts["cookiefile"] = cookies_file
@@ -1299,6 +1312,8 @@ def extract_direct_quality_options(url: str, cookies_file: str | None = None, pr
         # Allow format extraction even if some formats are unavailable
         "allow_unplayable_formats": True,
         "skip_unavailable_fragments": True,
+        "extractor_args": _youtube_extractor_args(),
+        "geo_bypass": True,
     }
     if cookies_file:
         info_opts["cookiefile"] = cookies_file
@@ -1371,6 +1386,8 @@ def extract_playlist_quality_options(url: str, cookies_file: str | None = None, 
         # Allow format extraction even if some formats are unavailable
         "allow_unplayable_formats": True,
         "skip_unavailable_fragments": True,
+        "extractor_args": _youtube_extractor_args(),
+        "geo_bypass": True,
     }
     if cookies_file:
         info_opts["cookiefile"] = cookies_file
