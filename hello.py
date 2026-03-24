@@ -409,6 +409,16 @@ def _resolve_cookie_file(cookies_file: str | None) -> str | None:
                 raise ValueError("Invalid PULSEDROP_COOKIES_B64 value") from exc
 
         if not cookie_text:
+            local_candidates = [
+                Path.cwd() / "cookies.txt",
+                Path(__file__).resolve().parent / "cookies.txt",
+            ]
+            for candidate in local_candidates:
+                try:
+                    if candidate.is_file():
+                        return str(candidate)
+                except Exception:
+                    continue
             return None
 
         handle = tempfile.NamedTemporaryFile(prefix="pulsedrop_cookies_", suffix=".txt", delete=False, mode="w", encoding="utf-8")
@@ -477,16 +487,20 @@ HTML_TEMPLATE = """
     @import url('https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;700&family=Sora:wght@600;700&display=swap');
 
     :root {
-      --ink: #fdf6e3;
-      --muted: #e8dfc4;
-      --bg-deep: #141119;
-      --bg-mid: #24192d;
-      --line: rgba(255, 246, 220, 0.18);
-      --orange: #ff934f;
-      --mint: #56f39a;
-      --danger: #ff6767;
-      --card: rgba(255, 255, 255, 0.04);
-      --glow: 0 12px 40px rgba(255, 147, 79, 0.18);
+            --ink: #fdf7ed;
+            --muted: #dccfb8;
+            --bg-deep: #120f16;
+            --bg-mid: #23192c;
+            --line: rgba(255, 245, 224, 0.14);
+            --line-strong: rgba(255, 245, 224, 0.24);
+            --orange: #ff9f5a;
+            --mint: #5ff6b5;
+            --danger: #ff6868;
+            --card: rgba(255, 255, 255, 0.04);
+            --card-strong: rgba(255, 255, 255, 0.065);
+            --glow: 0 16px 48px rgba(255, 159, 90, 0.17);
+            --radius-xl: 24px;
+            --radius-lg: 16px;
     }
     * { box-sizing: border-box; }
     body {
@@ -498,19 +512,59 @@ HTML_TEMPLATE = """
         radial-gradient(900px 500px at 8% -10%, rgba(255,147,79,0.22), transparent 60%),
         radial-gradient(900px 500px at 100% 110%, rgba(86,243,154,0.18), transparent 62%),
         linear-gradient(155deg, var(--bg-deep), var(--bg-mid));
-      padding: 22px;
+            padding: 24px;
       display: grid;
       place-items: center;
     }
     .shell {
-      width: min(940px, 100%);
-      border-radius: 24px;
-      padding: 26px;
-      border: 1px solid var(--line);
-      background: linear-gradient(180deg, rgba(255,255,255,0.06), rgba(255,255,255,0.03));
+            position: relative;
+            overflow: hidden;
+            width: min(980px, 100%);
+            border-radius: var(--radius-xl);
+            padding: 28px;
+            border: 1px solid var(--line);
+            background: linear-gradient(180deg, rgba(255,255,255,0.075), rgba(255,255,255,0.028));
       box-shadow: var(--glow);
       backdrop-filter: blur(8px);
     }
+        .shell::before {
+            content: "";
+            position: absolute;
+            inset: 0;
+            pointer-events: none;
+            background:
+                radial-gradient(450px 220px at 0% 0%, rgba(255, 159, 90, 0.1), transparent 70%),
+                radial-gradient(420px 220px at 100% 100%, rgba(95, 246, 181, 0.08), transparent 70%);
+            z-index: 0;
+        }
+        .shell > * {
+            position: relative;
+            z-index: 1;
+        }
+        .app-top {
+            margin-bottom: 12px;
+        }
+        .eyebrow {
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+            margin-bottom: 8px;
+            color: #ffd3ab;
+            letter-spacing: 0.08em;
+            font-size: 0.74rem;
+            text-transform: uppercase;
+            border: 1px solid rgba(255, 159, 90, 0.35);
+            border-radius: 999px;
+            padding: 6px 10px;
+            background: rgba(255, 159, 90, 0.11);
+        }
+        .eyebrow-dot {
+            width: 7px;
+            height: 7px;
+            border-radius: 999px;
+            background: var(--mint);
+            box-shadow: 0 0 0 6px rgba(95, 246, 181, 0.12);
+        }
     .title {
       margin: 0;
       font-family: \"Sora\", \"Space Grotesk\", sans-serif;
@@ -518,50 +572,64 @@ HTML_TEMPLATE = """
       letter-spacing: 0.02em;
     }
     .subtitle {
-      margin: 8px 0 18px;
+            margin: 10px 0 16px;
       color: var(--muted);
-      font-size: 1rem;
+            font-size: 1.02rem;
+            max-width: 66ch;
     }
         .badge-row {
             display: flex;
             flex-wrap: wrap;
             gap: 8px;
-            margin-bottom: 14px;
+            margin-bottom: 16px;
         }
         .badge {
             display: inline-flex;
             align-items: center;
             gap: 8px;
-            padding: 7px 10px;
+            padding: 7px 11px;
             border-radius: 999px;
-            font-size: 0.82rem;
+            font-size: 0.8rem;
             border: 1px solid var(--line);
             color: var(--muted);
-            background: rgba(255,255,255,0.05);
+            background: rgba(255,255,255,0.04);
         }
-        .badge.ok { color: #b8ffd8; border-color: rgba(86, 243, 154, 0.5); }
+        .badge.ok { color: #b8ffd8; border-color: rgba(86, 243, 154, 0.52); }
         .badge.warn { color: #ffd6a8; border-color: rgba(255, 193, 102, 0.5); }
         .badge.err { color: #ffd0d0; border-color: rgba(255, 103, 103, 0.5); }
     .section {
-      margin-top: 16px;
+            margin-top: 14px;
       border: 1px solid var(--line);
-      border-radius: 16px;
-      padding: 14px;
-      background: linear-gradient(180deg, rgba(255,255,255,0.04), rgba(0, 0, 0, 0.2));
-      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+            border-radius: var(--radius-lg);
+            padding: 16px;
+            background:
+                linear-gradient(180deg, var(--card-strong), rgba(0, 0, 0, 0.2)),
+                radial-gradient(220px 90px at 0% 0%, rgba(255, 159, 90, 0.07), transparent 72%);
+            box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+            animation: rise 0.45s ease both;
     }
+        .section:nth-of-type(2) { animation-delay: 0.05s; }
+        .section:nth-of-type(3) { animation-delay: 0.1s; }
+        .section:nth-of-type(4) { animation-delay: 0.15s; }
     .section h2 {
-      margin: 0 0 10px;
+            margin: 0 0 11px;
       font-family: \"Sora\", \"Space Grotesk\", sans-serif;
-      font-size: 1.1rem;
+            font-size: 1.08rem;
+            letter-spacing: 0.01em;
+        }
+        .section-note {
+            margin-top: 10px;
+            color: var(--muted);
+            font-size: 0.88rem;
+            line-height: 1.42;
     }
     .grid { display: grid; gap: 12px; }
     .input {
       width: 100%;
-      background: rgba(0, 0, 0, 0.24);
+            background: rgba(7, 5, 9, 0.34);
       color: var(--ink);
       border: 1px solid var(--line);
-      border-radius: 14px;
+            border-radius: 13px;
       padding: 13px 14px;
       font-size: 1rem;
       outline: none;
@@ -569,15 +637,20 @@ HTML_TEMPLATE = """
     }
     .input:focus {
       border-color: rgba(86, 243, 154, 0.7);
-      box-shadow: 0 0 0 3px rgba(86, 243, 154, 0.16);
-      background: rgba(0, 0, 0, 0.3);
+            box-shadow: 0 0 0 3px rgba(86, 243, 154, 0.15);
+            background: rgba(9, 7, 11, 0.4);
     }
-    .row { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; }
+        .row { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; }
+        .stack-row {
+            display: flex;
+            gap: 8px;
+            align-items: center;
+        }
     .btn {
       border: none;
-      border-radius: 14px;
+            border-radius: 12px;
       padding: 12px 18px;
-      font-size: 0.98rem;
+            font-size: 0.95rem;
       font-weight: 700;
       color: #1d130b;
       cursor: pointer;
@@ -598,15 +671,33 @@ HTML_TEMPLATE = """
       transform: none;
       box-shadow: none;
     }
-    .meta { color: var(--muted); display: grid; gap: 6px; font-size: 0.93rem; }
-    .small { color: var(--muted); margin-top: 14px; font-size: 0.88rem; line-height: 1.4; }
+        .icon-btn {
+            min-width: 44px;
+            padding: 10px 14px;
+            font-size: 1.15rem;
+            line-height: 1;
+        }
+        .danger-btn {
+            margin-top: 10px;
+            color: #ffe9e9;
+            background: linear-gradient(135deg, #ff7a7a, #d94f4f);
+            box-shadow: 0 6px 18px rgba(217, 79, 79, 0.26);
+        }
+        .meta { color: var(--muted); display: grid; gap: 6px; font-size: 0.92rem; }
+        .meta-block { margin-top: 10px; }
     .table-scroll { overflow-x: auto; }
     table {
-      width: 100%; border-collapse: collapse; margin-top: 10px;
-      border: 1px solid var(--line); border-radius: 12px; overflow: hidden; font-size: 0.9rem;
+            width: 100%; border-collapse: collapse; margin-top: 10px;
+            border: 1px solid var(--line); border-radius: 12px; overflow: hidden; font-size: 0.9rem;
+            background: rgba(0, 0, 0, 0.2);
     }
     th, td { text-align: left; padding: 10px; border-bottom: 1px solid rgba(255, 255, 255, 0.08); }
-    th { color: var(--muted); background: rgba(255, 255, 255, 0.04); }
+        th {
+            color: var(--muted);
+            background: rgba(255, 255, 255, 0.045);
+            font-weight: 600;
+            letter-spacing: 0.01em;
+        }
     tr:hover td { background: rgba(255, 255, 255, 0.02); }
     .hidden { display: none; }
     .row-action {
@@ -618,15 +709,47 @@ HTML_TEMPLATE = """
       transform: translateY(-1px);
       filter: brightness(1.03);
     }
+        .queue-wrap {
+            margin-top: 10px;
+            padding: 11px;
+            border: 1px dashed var(--line-strong);
+            border-radius: 12px;
+            background: rgba(255, 255, 255, 0.02);
+        }
+        .queue-title {
+            font-size: 0.84rem;
+            color: var(--muted);
+            letter-spacing: 0.04em;
+            text-transform: uppercase;
+        }
+        .queue-list {
+            margin-top: 6px;
+            max-height: 200px;
+            overflow-y: auto;
+            display: grid;
+            gap: 7px;
+        }
     .progress-wrap { margin-top: 10px; }
-    .progress-bar { height: 12px; border-radius: 999px; background: rgba(255,255,255,0.12); overflow: hidden; }
+        .progress-bar { height: 12px; border-radius: 999px; background: rgba(255,255,255,0.12); overflow: hidden; }
     .progress-fill { height: 100%; width: 0%; background: linear-gradient(90deg, var(--mint), #84ffc7); }
+        @keyframes rise {
+            from {
+                opacity: 0;
+                transform: translateY(8px);
+            }
+            to {
+                opacity: 1;
+                transform: translateY(0);
+            }
+        }
     @media (max-width: 768px) {
-      body { padding: 10px; place-items: stretch; }
-      .shell { width: 100%; border-radius: 14px; padding: 14px; }
+            body { padding: 10px; place-items: stretch; }
+            .shell { width: 100%; border-radius: 14px; padding: 14px; }
       .section { padding: 12px; }
       .row { flex-direction: column; align-items: stretch; }
       .btn { width: 100%; padding: 12px 14px; }
+            .icon-btn { width: 100%; }
+            .stack-row { flex-direction: column; align-items: stretch; }
       .row-action { width: 100%; }
       table, thead, tbody, th, td, tr { display: block; width: 100%; }
       thead { display: none; }
@@ -662,20 +785,23 @@ HTML_TEMPLATE = """
 </head>
 <body>
   <div class=\"shell\">
+        <div class=\"app-top\">
+            <span class=\"eyebrow\"><span class=\"eyebrow-dot\"></span>Pro Download Console</span>
+        </div>
     <h1 class=\"title\">PulseDrop Downloader</h1>
-    <p class=\"subtitle\">Choose quality first, then download with native browser download flow.</p>
+        <p class=\"subtitle\">Pick quality first, then download with a stable browser-native flow for single videos, playlists, and direct links.</p>
         <div class=\"badge-row\" id=\"health-badges\"></div>
 
     <section class=\"section\">
       <h2>Single Video Downloader</h2>
       <form id=\"quality-form\" class=\"grid\">
         <input id=\"video-url\" class=\"input\" type=\"text\" placeholder=\"Paste YouTube / Facebook / Instagram / TikTok video link\" required>
-                <input id="net-proxy" class="input" type="text" placeholder="Optional proxy (e.g. http://127.0.0.1:7890)">
-                <input id="net-cookies" class="input" type="text" placeholder="Optional cookies.txt full path (e.g. E:/Javascript/Python/cookies.txt)">
+                <input id=\"net-proxy\" class=\"input\" type=\"text\" placeholder=\"Optional proxy (e.g. http://127.0.0.1:7890)\">
+                <input id=\"net-cookies\" class=\"input\" type=\"text\" placeholder=\"Optional cookies.txt full path (e.g. E:/Javascript/Python/cookies.txt)\">
         <div class=\"row\"><button class=\"btn\" type=\"submit\">Show Available Quality</button></div>
       </form>
 
-      <div id=\"quality-info\" class=\"meta\" style=\"margin-top:10px;\"></div>
+            <div id=\"quality-info\" class=\"meta meta-block\"></div>
       <div id=\"quality-table-wrap\" class=\"hidden\">
         <div class=\"table-scroll\">
           <table>
@@ -692,55 +818,55 @@ HTML_TEMPLATE = """
     </section>
 
     <section class=\"section\">
-      <h2>Playlist Downloader (Separate Box)</h2>
+            <h2>Playlist Downloader</h2>
       <form id=\"playlist-form\" class=\"grid\">
         <input id=\"playlist-url\" class=\"input\" type=\"text\" placeholder=\"Paste playlist link\" required>
                 <div class=\"row\"><button class=\"btn\" type=\"submit\">Show Playlist Quality</button></div>
       </form>
-      <div id=\"playlist-info\" class=\"meta\" style=\"margin-top:10px;\"></div>
+            <div id=\"playlist-info\" class=\"meta meta-block\"></div>
             <div id=\"playlist-table-wrap\" class=\"hidden\">
                 <div class=\"table-scroll\">
-                  <table>
-                      <thead><tr><th>Quality</th><th>Per Video</th><th>Approx Total</th><th>Action</th></tr></thead>
-                      <tbody id=\"playlist-table-body\"></tbody>
-                  </table>
+                    <table>
+                        <thead><tr><th>Quality</th><th>Per Video</th><th>Approx Total</th><th>Action</th></tr></thead>
+                        <tbody id=\"playlist-table-body\"></tbody>
+                    </table>
                 </div>
             </div>
       <div id=\"playlist-progress\" class=\"progress-wrap hidden\">
         <div class=\"meta\" id=\"playlist-progress-text\">Preparing...</div>
         <div class=\"progress-bar\"><div id=\"playlist-progress-fill\" class=\"progress-fill\"></div></div>
       </div>
-      <div class=\"small\">Playlist is downloaded sequentially, then browser receives one ZIP file.</div>
+            <div class=\"section-note\">Playlist is downloaded sequentially and returned as a single ZIP file.</div>
     </section>
 
     <section class=\"section\">
       <h2>Any Video Downloader (Direct Link)</h2>
       <form id=\"direct-form\" class=\"grid\">
-        <div class=\"row\" style=\"display: flex; gap: 5px; align-items: center;\">
-          <input id=\"direct-url\" class=\"input\" type=\"text\" placeholder=\"Paste any direct/public video page or file link\" required style=\"flex: 1;\">
-          <button type=\"button\" id=\"direct-add-btn\" class=\"btn\" style=\"padding: 10px 15px; min-width: 50px;\" title=\"Add another URL to queue\">+</button>
+                <div class=\"stack-row\">
+                    <input id=\"direct-url\" class=\"input\" type=\"text\" placeholder=\"Paste any direct/public video page or file link\" required>
+                    <button type=\"button\" id=\"direct-add-btn\" class=\"btn icon-btn\" title=\"Add another URL to queue\">+</button>
         </div>
-        <div id=\"direct-queue-wrap\" class=\"hidden\" style=\"margin-top: 10px; padding: 10px; border: 1px solid #ddd; border-radius: 4px;\">
-          <strong>Queue:</strong>
-          <div id=\"direct-queue-list\" style=\"margin-top: 5px; max-height: 200px; overflow-y: auto;\"></div>
+                <div id=\"direct-queue-wrap\" class=\"queue-wrap hidden\">
+                    <strong class=\"queue-title\">Queue</strong>
+                    <div id=\"direct-queue-list\" class=\"queue-list\"></div>
         </div>
         <div class=\"row\"><button class=\"btn\" type=\"submit\" id=\"direct-submit-btn\">Show Quality + Size</button></div>
       </form>
-      <div id=\"direct-info\" class=\"meta\" style=\"margin-top:10px;\"></div>
+            <div id=\"direct-info\" class=\"meta meta-block\"></div>
             <div id=\"direct-table-wrap\" class=\"hidden\">
                 <div class=\"table-scroll\">
-                  <table>
-                      <thead><tr><th>Quality</th><th>Estimated Size</th><th>Action</th></tr></thead>
-                      <tbody id=\"direct-table-body\"></tbody>
-                  </table>
+                    <table>
+                        <thead><tr><th>Quality</th><th>Estimated Size</th><th>Action</th></tr></thead>
+                        <tbody id=\"direct-table-body\"></tbody>
+                    </table>
                 </div>
             </div>
       <div id=\"direct-progress\" class=\"progress-wrap hidden\">
         <div class=\"meta\" id=\"direct-progress-text\">Preparing...</div>
         <div class=\"progress-bar\"><div id=\"direct-progress-fill\" class=\"progress-fill\"></div></div>
-        <button type=\"button\" id=\"direct-cancel-btn\" class=\"btn\" style=\"margin-top: 10px; background-color: #d32f2f;\">Cancel Download</button>
+                <button type=\"button\" id=\"direct-cancel-btn\" class=\"btn danger-btn\">Cancel Download</button>
       </div>
-      <div class=\"small\">Use this when you only have a direct/public video link and not a specific platform flow. Add multiple URLs with the <strong>+</strong> button to queue them.</div>
+            <div class=\"section-note\">Use this when you only have a public video page or direct file URL. Add multiple links with <strong>+</strong> to process in queue.</div>
     </section>
   </div>
 
@@ -893,7 +1019,7 @@ HTML_TEMPLATE = """
             return { proxy, cookies };
         }
 
-    async function fetchJsonWithTimeout(url, options = {}, timeoutMs = 18000) {
+        async function fetchJsonWithTimeout(url, options = {}, timeoutMs = 18000) {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
       try {
@@ -904,6 +1030,19 @@ HTML_TEMPLATE = """
         clearTimeout(timer);
       }
     }
+
+        async function fetchJsonWithOneRetry(url, options = {}, timeoutMs = 18000, retryTimeoutMs = 30000) {
+            try {
+                const first = await fetchJsonWithTimeout(url, options, timeoutMs);
+                return { ...first, retried: false };
+            } catch (err) {
+                if (!(err && err.name === 'AbortError')) {
+                    throw err;
+                }
+                const second = await fetchJsonWithTimeout(url, options, retryTimeoutMs);
+                return { ...second, retried: true };
+            }
+        }
 
     async function startDownloadJob(payload, mode) {
       const resp = await fetch('/start-download', {
@@ -1166,11 +1305,11 @@ HTML_TEMPLATE = """
       const url = document.getElementById('video-url').value;
 
       try {
-        const { resp, data } = await fetchJsonWithTimeout('/qualities', {
+                const { resp, data, retried } = await fetchJsonWithOneRetry('/qualities', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ url, ...netOptions() })
-        }, 18000);
+                }, 18000, 32000);
 
         if (!resp.ok) {
                     const req = data.request_id ? ` [request ${data.request_id}]` : '';
@@ -1178,14 +1317,15 @@ HTML_TEMPLATE = """
           return;
         }
 
-        const warning = data.warning ? ` | ${data.warning}` : '';
+                const warning = data.warning ? ` | ${data.warning}` : '';
         const cacheNote = data.cached ? ' | cached' : '';
-        qualityInfo.textContent = data.title + ' | ' + data.platform + cacheNote + warning;
+                const retryNote = retried ? ' | retried' : '';
+                qualityInfo.textContent = data.title + ' | ' + data.platform + cacheNote + retryNote + warning;
         renderRows(url, data.qualities);
         qualityWrap.classList.remove('hidden');
       } catch (err) {
         qualityInfo.textContent = (err && err.name === 'AbortError')
-          ? 'Quality lookup timed out. Try again with cookies.txt for faster stable YouTube results.'
+                    ? 'Quality lookup timed out twice. Add cookies.txt path in Network options (or place cookies.txt beside hello.py) and retry.'
           : 'Request failed. Please try again.';
       } finally {
         qualitySubmit.disabled = false;
@@ -1200,11 +1340,11 @@ HTML_TEMPLATE = """
             playlistWrap.classList.add('hidden');
             playlistInfo.textContent = 'Loading playlist quality options (fast mode)...';
       try {
-                const { resp, data } = await fetchJsonWithTimeout('/playlist-qualities', {
+                const { resp, data, retried } = await fetchJsonWithOneRetry('/playlist-qualities', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ url, ...netOptions() })
-                }, 22000);
+                }, 22000, 38000);
                 if (!resp.ok) {
                     const req = data.request_id ? ` [request ${data.request_id}]` : '';
                     playlistInfo.textContent = (data.error || 'Unable to read playlist quality list') + req;
@@ -1212,14 +1352,15 @@ HTML_TEMPLATE = """
                 }
 
                 const countInfo = data.entry_count ? ` | ${data.entry_count} videos` : '';
-                const warning = data.warning ? ` | ${data.warning}` : '';
+                                const warning = data.warning ? ` | ${data.warning}` : '';
                 const cacheNote = data.cached ? ' | cached' : '';
-                playlistInfo.textContent = `${data.title}${countInfo}${cacheNote}${warning}`;
+                                const retryNote = retried ? ' | retried' : '';
+                                playlistInfo.textContent = `${data.title}${countInfo}${cacheNote}${retryNote}${warning}`;
                 renderPlaylistRows(url, data.qualities);
                 playlistWrap.classList.remove('hidden');
       } catch (err) {
                 playlistInfo.textContent = (err && err.name === 'AbortError')
-                  ? 'Playlist quality lookup timed out. Try again with cookies.txt for more stable YouTube listing.'
+                                    ? 'Playlist quality lookup timed out twice. Add cookies.txt path in Network options (or place cookies.txt beside hello.py) and retry.'
                   : 'Request failed. Please try again.';
       } finally {
                 playlistSubmit.disabled = false;
