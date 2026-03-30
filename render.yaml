@@ -4,7 +4,7 @@ services:
     env: python
     plan: free
     buildCommand: apt-get update && apt-get install -y ffmpeg && pip install -r requirements.txt
-    startCommand: python hello.py --serve --host 0.0.0.0 --port $PORT
+    startCommand: gunicorn "hello:APP" --bind 0.0.0.0:$PORT --workers 2 --threads 8 --worker-class gthread --timeout 600
     autoDeploy: true
     envVars:
       - key: PYTHON_VERSION
