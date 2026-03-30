@@ -1,4 +1,15 @@
+# Core app
 flask
-yt-dlp>=2025.1.15
 imageio-ffmpeg
 redis
+
+# Downloader — keep updated: pip install -U yt-dlp
+yt-dlp>=2025.1.15
+
+# Strongly recommended for yt-dlp (wider site support: crypto, Brotli, websockets, tags)
+# See: https://github.com/yt-dlp/yt-dlp/wiki/Dependencies
+pycryptodomex>=3.20.0
+brotli>=1.1.0
+websockets>=12.0
+mutagen>=1.47.0
+certifi>=2024.2.2
