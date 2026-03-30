@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: pulsevideodownloader
+    env: python
+    plan: free
+    buildCommand: apt-get update && apt-get install -y ffmpeg && pip install -r requirements.txt
+    startCommand: python hello.py --serve --host 0.0.0.0 --port $PORT
+    autoDeploy: true
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.9
+      - key: PULSEDROP_COOKIES_TXT
+        sync: false
+      - key: PULSEDROP_COOKIES_B64
+        sync: false
+      - key: PULSEDROP_YT_PO_TOKEN
+        sync: false
+      - key: PULSEDROP_YT_VISITOR_DATA
+        sync: false
+      - key: PULSEDROP_PROXY
+        sync: false
