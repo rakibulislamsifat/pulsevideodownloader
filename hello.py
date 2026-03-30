@@ -2132,21 +2132,41 @@ DEFAULT_VIDEO_FORMAT = (
 )
 
 
-def _youtube_extractor_args() -> dict:
-    # Try multiple YouTube clients because some hosted IPs are blocked on web-only client flows.
-    return {
-        "youtube": {
-            "player_client": ["android", "web", "tv_embedded"],
-        }
-    }
+def _youtube_env_overrides() -> dict:
+    yt_args: dict[str, list[str]] = {}
+    visitor_data = (os.getenv("PULSEDROP_YT_VISITOR_DATA") or "").strip()
+    po_token = (os.getenv("PULSEDROP_YT_PO_TOKEN") or "").strip()
+    if visitor_data:
+        yt_args["visitor_data"] = [visitor_data]
+    if po_token:
+        token = po_token if "+" in po_token else f"web.gvs+{po_token}"
+        yt_args["po_token"] = [token]
+    return yt_args
 
 
-def _youtube_extractor_profiles() -> list[dict]:
-    # Ordered from most permissive to most conservative client profiles.
+def _youtube_extractor_args(cookie_enabled: bool = False) -> dict:
+    # On hosted providers, web/mweb clients with cookies are often more reliable than android-only flows.
+    player_clients = ["web", "mweb", "tv_embedded", "android"] if cookie_enabled else ["android", "web", "mweb", "tv_embedded"]
+    yt_args: dict[str, list[str]] = {"player_client": player_clients}
+    yt_args.update(_youtube_env_overrides())
+    return {"youtube": yt_args}
+
+
+def _youtube_extractor_profiles(cookie_enabled: bool = False) -> list[dict]:
+    # With cookies, prioritize web-like clients first for account-auth flows.
+    if cookie_enabled:
+        return [
+            {"youtube": {"player_client": ["web", "mweb", "tv_embedded"]}},
+            {"youtube": {"player_client": ["web"]}},
+            {"youtube": {"player_client": ["mweb"]}},
+            {"youtube": {"player_client": ["tv_embedded"]}},
+            {"youtube": {"player_client": ["android"]}},
+        ]
     return [
-        {"youtube": {"player_client": ["android", "web", "tv_embedded"]}},
+        {"youtube": {"player_client": ["android", "web", "mweb", "tv_embedded"]}},
         {"youtube": {"player_client": ["android"]}},
         {"youtube": {"player_client": ["web"]}},
+        {"youtube": {"player_client": ["mweb"]}},
         {"youtube": {"player_client": ["tv_embedded"]}},
     ]
 
@@ -2193,7 +2213,8 @@ def _normalize_youtube_single_url(url: str) -> str:
 
 def _extract_info_with_profiles(normalized: str, base_options: dict, download: bool) -> dict:
     is_youtube = platform_name(normalized) == "YouTube"
-    profiles = _youtube_extractor_profiles() if is_youtube else [None]
+    cookie_enabled = bool(base_options.get("cookiefile"))
+    profiles = _youtube_extractor_profiles(cookie_enabled=cookie_enabled) if is_youtube else [None]
     last_exc: Exception | None = None
     best_info: dict | None = None
     best_count = -1
@@ -2285,7 +2306,7 @@ def build_options(
         "overwrites": False,
         "quiet": False,
         "skip_unavailable_fragments": True,
-        "extractor_args": _youtube_extractor_args(),
+        "extractor_args": _youtube_extractor_args(cookie_enabled=bool(cookies_file)),
         "geo_bypass": True,
         # For playlists: skip entries that can't be downloaded instead of failing entire playlist
         "skip_unavailable_entries": True,
@@ -2751,8 +2772,8 @@ def _friendly_extract_error(exc: Exception) -> str:
     if "sign in to confirm you" in lowered and "bot" in lowered:
         return (
             "YouTube anti-bot verification blocked this request. "
-            "Provide authenticated cookies: set PULSEDROP_COOKIES_TXT or PULSEDROP_COOKIES_B64 in your host environment, "
-            "or upload a valid cookies.txt path in the app."
+            "Provide authenticated cookies and anti-bot hints on hosted servers: set PULSEDROP_COOKIES_TXT (or _B64), "
+            "optionally set PULSEDROP_YT_PO_TOKEN and PULSEDROP_YT_VISITOR_DATA, and if needed set PULSEDROP_PROXY."
         )
     if any(token in lowered for token in ("timed out", "timeout", "10054", "forcibly closed", "handshake")):
         return "Network/TLS connection failed while reading this link. Try adding cookies.txt, a proxy, or retry in a few moments."
@@ -2828,7 +2849,7 @@ def _download_with_selector_chain(
     retry_detail: str,
 ) -> dict:
     is_youtube = platform_name(normalized) == "YouTube"
-    profiles = _youtube_extractor_profiles() if is_youtube else [None]
+    profiles = _youtube_extractor_profiles(cookie_enabled=bool(cookies_file)) if is_youtube else [None]
     last_exc: Exception | None = None
     for idx, selector in enumerate(selectors):
         ensure_job_not_cancelled(job_id)
@@ -2967,7 +2988,7 @@ def extract_quality_options(url: str, cookies_file: str | None = None, proxy_url
         # Allow format extraction even if some formats are unavailable
         "allow_unplayable_formats": True,
         "skip_unavailable_fragments": True,
-        "extractor_args": _youtube_extractor_args(),
+        "extractor_args": _youtube_extractor_args(cookie_enabled=bool(cookies_file)),
         "geo_bypass": True,
     }
     if (os.getenv("PULSEDROP_INSECURE_SSL") or "").strip().lower() in {"1", "true", "yes", "on"}:
@@ -3042,7 +3063,7 @@ def extract_direct_quality_options(url: str, cookies_file: str | None = None, pr
         # Allow format extraction even if some formats are unavailable
         "allow_unplayable_formats": True,
         "skip_unavailable_fragments": True,
-        "extractor_args": _youtube_extractor_args(),
+        "extractor_args": _youtube_extractor_args(cookie_enabled=bool(cookies_file)),
         "geo_bypass": True,
     }
     if (os.getenv("PULSEDROP_INSECURE_SSL") or "").strip().lower() in {"1", "true", "yes", "on"}:
@@ -3585,6 +3606,10 @@ def health() -> Response:
             "sqlite": {"available": db_ok, "error": db_error},
             "redis": {"available": redis_ok, "error": redis_error, "queue": REDIS_QUEUE_NAME, "pending_jobs": queue_depth},
             "proxy": {"configured": proxy_configured, "note": "Set PULSEDROP_PROXY on the server if needed."},
+            "youtube_auth": {
+                "po_token_configured": bool((os.getenv("PULSEDROP_YT_PO_TOKEN") or "").strip()),
+                "visitor_data_configured": bool((os.getenv("PULSEDROP_YT_VISITOR_DATA") or "").strip()),
+            },
         }
     )
 
