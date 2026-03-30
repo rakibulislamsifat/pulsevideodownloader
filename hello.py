@@ -1150,13 +1150,13 @@ HTML_TEMPLATE = """
     </header>
 
     <nav class="tabs" role="tablist" aria-label="Download mode">
-      <button type="button" class="tab" role="tab" id="tab-single" aria-selected="true" aria-controls="tab-panel-single">Single video</button>
+      <button type="button" class="tab" role="tab" id="tab-direct" aria-selected="true" aria-controls="tab-panel-direct">Direct link</button>
+      <button type="button" class="tab" role="tab" id="tab-single" aria-selected="false" aria-controls="tab-panel-single">Single video</button>
       <button type="button" class="tab" role="tab" id="tab-playlist" aria-selected="false" aria-controls="tab-panel-playlist">Playlist</button>
-      <button type="button" class="tab" role="tab" id="tab-direct" aria-selected="false" aria-controls="tab-panel-direct">Direct link</button>
     </nav>
 
     <main id="main-content">
-      <div id="tab-panel-single" class="tab-panel is-active" role="tabpanel" aria-labelledby="tab-single">
+      <div id="tab-panel-single" class="tab-panel" role="tabpanel" aria-labelledby="tab-single">
         <section class="section">
           <h2>Video URL</h2>
           <form id="quality-form" class="grid" novalidate>
@@ -1213,7 +1213,7 @@ HTML_TEMPLATE = """
         </section>
       </div>
 
-      <div id="tab-panel-direct" class="tab-panel" role="tabpanel" aria-labelledby="tab-direct">
+      <div id="tab-panel-direct" class="tab-panel is-active" role="tabpanel" aria-labelledby="tab-direct">
         <section class="section">
           <h2>Direct URL</h2>
           <form id="direct-form" class="grid" novalidate>
@@ -1254,7 +1254,9 @@ HTML_TEMPLATE = """
     <footer class="app-footer">
       For personal / permitted content only. Vuleo Ulta palta download korben na, ami kintu sob dekhtesi
       <br>
-      Developer: Rakib ([@rakib-007](https://github.com/rakib-007))
+      Developer name: Rakibul Islam Sifat
+      <br>
+      GitHub: <a class="link-download" href="https://github.com/rakib-007" target="_blank" rel="noopener noreferrer">github.com/rakib-007</a>
     </footer>
   </div>
 
