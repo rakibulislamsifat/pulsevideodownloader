@@ -19,7 +19,9 @@ import uuid
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from urllib.parse import parse_qsl, urlencode, urlparse, urlsplit, urlunsplit
+from urllib.error import URLError
+from urllib.parse import parse_qs, parse_qsl, quote, urlencode, urlparse, urlsplit, urlunsplit
+from urllib.request import Request, urlopen
 
 import imageio_ffmpeg
 from flask import Flask, Response, g, jsonify, render_template_string, request, send_file
@@ -2130,6 +2132,153 @@ DEFAULT_VIDEO_FORMAT = (
     "bestvideo+bestaudio/"
     "best[vcodec!=none]+bestaudio/"
 )
+YOUTUBE_API_URL_SELECTOR_PREFIX = "__yt_api_url__:"
+YOUTUBE_API_PLAYLIST_SELECTOR = "__yt_api_playlist__"
+
+
+def _youtube_video_id(url: str) -> str | None:
+    parsed = urlsplit(url)
+    host = (parsed.netloc or "").lower()
+    path = (parsed.path or "").strip("/")
+    if "youtu.be" in host and path:
+        return path.split("/")[0]
+    if "youtube.com" in host:
+        if path == "watch":
+            return (parse_qs(parsed.query).get("v") or [None])[0]
+        if path.startswith("shorts/"):
+            return path.split("/", 1)[1].split("/")[0]
+        if path.startswith("embed/"):
+            return path.split("/", 1)[1].split("/")[0]
+    return None
+
+
+def _youtube_playlist_id(url: str) -> str | None:
+    parsed = urlsplit(url)
+    host = (parsed.netloc or "").lower()
+    if "youtube.com" not in host and "youtu.be" not in host:
+        return None
+    return (parse_qs(parsed.query).get("list") or [None])[0]
+
+
+def _youtube_api_instances() -> list[str]:
+    raw = (os.getenv("PULSEDROP_YT_API_INSTANCES") or "").strip()
+    if raw:
+        items = [x.strip().rstrip("/") for x in raw.split(",") if x.strip()]
+        if items:
+            return items
+    return [
+        "https://invidious.privacyredirect.com",
+        "https://yewtu.be",
+        "https://invidious.fdn.fr",
+    ]
+
+
+def _http_json(url: str, timeout: int = 20) -> dict | None:
+    req = Request(url, headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"})
+    try:
+        with urlopen(req, timeout=timeout) as resp:
+            body = resp.read().decode("utf-8", errors="replace")
+            parsed = json.loads(body)
+            if isinstance(parsed, dict):
+                return parsed
+    except (URLError, TimeoutError, json.JSONDecodeError, ValueError):
+        return None
+    return None
+
+
+def _youtube_api_get(path: str) -> dict | None:
+    for base in _youtube_api_instances():
+        data = _http_json(f"{base}{path}")
+        if isinstance(data, dict):
+            return data
+    return None
+
+
+def _pick_api_progressive_stream(video_info: dict) -> dict | None:
+    streams = video_info.get("formatStreams")
+    if not isinstance(streams, list):
+        return None
+    candidates = []
+    for stream in streams:
+        if not isinstance(stream, dict):
+            continue
+        url = stream.get("url")
+        if not isinstance(url, str) or not url.startswith("http"):
+            continue
+        label = str(stream.get("qualityLabel") or stream.get("quality") or "Auto")
+        digits = re.findall(r"\d+", label)
+        height = int(digits[0]) if digits else 0
+        clen = stream.get("clen")
+        size = int(clen) if isinstance(clen, str) and clen.isdigit() else (int(clen) if isinstance(clen, int) else None)
+        candidates.append(
+            {
+                "url": url,
+                "height": height,
+                "label": label,
+                "size_bytes": size,
+                "ext": str(stream.get("container") or stream.get("type") or "mp4"),
+            }
+        )
+    if not candidates:
+        return None
+    return max(candidates, key=lambda c: (c.get("height") or 0, c.get("size_bytes") or 0))
+
+
+def _youtube_api_video_quality_options(url: str) -> dict | None:
+    video_id = _youtube_video_id(url)
+    if not video_id:
+        return None
+    info = _youtube_api_get(f"/api/v1/videos/{quote(video_id)}")
+    if not info:
+        return None
+    stream = _pick_api_progressive_stream(info)
+    if not stream:
+        return None
+    size = stream.get("size_bytes")
+    label = f"{stream.get('label', 'Auto')} API stream"
+    return {
+        "url": url,
+        "platform": "YouTube",
+        "title": str(info.get("title") or "YouTube video"),
+        "warning": "Using YouTube API fallback stream (hosted-mode).",
+        "qualities": [
+            {
+                "label": label,
+                "format_id": None,
+                "selector": f"{YOUTUBE_API_URL_SELECTOR_PREFIX}{stream['url']}",
+                "size_bytes": size,
+                "size_text": format_size(size),
+            }
+        ],
+    }
+
+
+def _youtube_api_playlist_quality_options(url: str) -> dict | None:
+    playlist_id = _youtube_playlist_id(url)
+    if not playlist_id:
+        return None
+    info = _youtube_api_get(f"/api/v1/playlists/{quote(playlist_id)}")
+    if not info:
+        return None
+    videos = info.get("videos") if isinstance(info.get("videos"), list) else []
+    entry_count = int(info.get("videoCount") or len(videos) or 0)
+    return {
+        "url": url,
+        "platform": "YouTube",
+        "title": str(info.get("title") or "YouTube playlist"),
+        "warning": "Using YouTube API fallback for playlist download.",
+        "entry_count": entry_count,
+        "qualities": [
+            {
+                "label": "Best Available (YouTube API fallback)",
+                "format_id": None,
+                "selector": YOUTUBE_API_PLAYLIST_SELECTOR,
+                "size_bytes": None,
+                "size_text": "Unknown",
+                "total_size_text": "Unknown",
+            }
+        ],
+    }
 
 
 def _youtube_env_overrides() -> dict:
@@ -3001,6 +3150,11 @@ def extract_quality_options(url: str, cookies_file: str | None = None, proxy_url
     try:
         info = _extract_info_with_profiles(normalized, info_opts, download=False)
     except Exception as format_exc:
+        if platform == "YouTube":
+            api_fallback = _youtube_api_video_quality_options(normalized)
+            if api_fallback:
+                api_fallback["warning"] = f"{_friendly_extract_error(format_exc)} | {api_fallback.get('warning', '')}".strip(" |")
+                return api_fallback
         LOGGER.warning(f"Quality probe failed for {normalized}: {format_exc}. Using fallback.")
         return {
             "url": normalized,
@@ -3141,7 +3295,7 @@ def extract_playlist_quality_options(url: str, cookies_file: str | None = None, 
         # Allow format extraction even if some formats are unavailable
         "allow_unplayable_formats": True,
         "skip_unavailable_fragments": True,
-        "extractor_args": _youtube_extractor_args(),
+        "extractor_args": _youtube_extractor_args(cookie_enabled=bool(cookies_file)),
         "geo_bypass": True,
     }
     if (os.getenv("PULSEDROP_INSECURE_SSL") or "").strip().lower() in {"1", "true", "yes", "on"}:
@@ -3154,6 +3308,11 @@ def extract_playlist_quality_options(url: str, cookies_file: str | None = None, 
     try:
         info = _extract_info_with_profiles(normalized, info_opts, download=False)
     except Exception as format_exc:
+        if platform == "YouTube":
+            api_fallback = _youtube_api_playlist_quality_options(normalized)
+            if api_fallback:
+                api_fallback["warning"] = f"{_friendly_extract_error(format_exc)} | {api_fallback.get('warning', '')}".strip(" |")
+                return api_fallback
         LOGGER.warning(f"Playlist quality probe failed for {normalized}: {format_exc}. Using fallback.")
         return {
             "url": normalized,
@@ -3230,6 +3389,95 @@ def extract_playlist_quality_options(url: str, cookies_file: str | None = None, 
     }
 
 
+def _download_direct_media_url(
+    media_url: str,
+    output_template: str,
+    cookies_file: str | None,
+    proxy_url: str | None,
+    progress_hook,
+) -> dict:
+    ffmpeg_location = resolve_ffmpeg_location()
+    options = {
+        "outtmpl": output_template,
+        "noplaylist": True,
+        "retries": 20,
+        "socket_timeout": 45,
+        "source_address": "0.0.0.0",
+        "quiet": False,
+        "http_headers": {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/126.0.0.0 Safari/537.36"
+            ),
+        },
+    }
+    if progress_hook:
+        options["progress_hooks"] = [progress_hook]
+    if cookies_file:
+        options["cookiefile"] = cookies_file
+    if proxy_url:
+        options["proxy"] = proxy_url
+    if ffmpeg_location:
+        options["ffmpeg_location"] = ffmpeg_location
+    with YoutubeDL(options) as ydl:
+        return ydl.extract_info(media_url, download=True)
+
+
+def _download_youtube_playlist_via_api(
+    job_id: str,
+    url: str,
+    temp_dir: Path,
+    cookies_file: str | None,
+    proxy_url: str | None,
+) -> dict:
+    playlist_id = _youtube_playlist_id(url)
+    if not playlist_id:
+        raise RuntimeError("Could not read YouTube playlist id from URL.")
+    info = _youtube_api_get(f"/api/v1/playlists/{quote(playlist_id)}")
+    if not info:
+        raise RuntimeError("YouTube API fallback could not load this playlist.")
+    videos = info.get("videos") if isinstance(info.get("videos"), list) else []
+    if not videos:
+        raise RuntimeError("YouTube API fallback returned an empty playlist.")
+    max_items = max(1, int((os.getenv("PULSEDROP_API_PLAYLIST_LIMIT") or "30").strip() or "30"))
+    total = min(len(videos), max_items)
+    downloaded = 0
+    for idx, item in enumerate(videos[:max_items], start=1):
+        ensure_job_not_cancelled(job_id)
+        if not isinstance(item, dict):
+            continue
+        video_id = str(item.get("videoId") or "").strip()
+        if not video_id:
+            continue
+        update_job(
+            job_id,
+            status="downloading",
+            progress_percent=((idx - 1) / max(1, total)) * 98.0,
+            speed_text="0 B/s",
+            eta_text="--",
+            detail=f"API item {idx}/{total}",
+        )
+        video_info = _youtube_api_get(f"/api/v1/videos/{quote(video_id)}")
+        if not video_info:
+            continue
+        stream = _pick_api_progressive_stream(video_info)
+        if not stream:
+            continue
+        item_template = str(temp_dir / f"{sanitize_name(str(video_info.get('title') or video_id))} [%(id)s].%(ext)s")
+        _download_direct_media_url(
+            media_url=stream["url"],
+            output_template=item_template,
+            cookies_file=cookies_file,
+            proxy_url=proxy_url,
+            progress_hook=None,
+        )
+        downloaded += 1
+    if downloaded == 0:
+        raise RuntimeError("YouTube API fallback could not download any playlist entries.")
+    return {"title": str(info.get("title") or "playlist_download")}
+
+
 def run_single_job(
     job_id: str,
     url: str,
@@ -3275,18 +3523,30 @@ def run_single_job(
 
         output_template = str(temp_dir / safe_output_template())
         ensure_job_not_cancelled(job_id)
-        selectors = _selector_chain(selector, label)
-        info = _download_with_selector_chain(
-            normalized=normalized,
-            output_template=output_template,
-            cookies_file=cookies_file,
-            proxy_url=proxy_url,
-            playlist_mode=False,
-            selectors=selectors,
-            progress_hook=progress_hook,
-            job_id=job_id,
-            retry_detail="Selected format unavailable. Retrying with alternative quality...",
-        )
+        if selector.startswith(YOUTUBE_API_URL_SELECTOR_PREFIX):
+            media_url = selector[len(YOUTUBE_API_URL_SELECTOR_PREFIX) :].strip()
+            if not media_url:
+                raise RuntimeError("YouTube API fallback returned an empty media URL.")
+            info = _download_direct_media_url(
+                media_url=media_url,
+                output_template=output_template,
+                cookies_file=cookies_file,
+                proxy_url=proxy_url,
+                progress_hook=progress_hook,
+            )
+        else:
+            selectors = _selector_chain(selector, label)
+            info = _download_with_selector_chain(
+                normalized=normalized,
+                output_template=output_template,
+                cookies_file=cookies_file,
+                proxy_url=proxy_url,
+                playlist_mode=False,
+                selectors=selectors,
+                progress_hook=progress_hook,
+                job_id=job_id,
+                retry_detail="Selected format unavailable. Retrying with alternative quality...",
+            )
 
         files = _post_download_files(temp_dir)
         files = _merge_split_streams_if_needed(temp_dir, files)
@@ -3367,18 +3627,27 @@ def run_playlist_job(
 
         output_template = str(temp_dir / safe_output_template())
         ensure_job_not_cancelled(job_id)
-        selectors = _selector_chain(selector, label)
-        info = _download_with_selector_chain(
-            normalized=normalized,
-            output_template=output_template,
-            cookies_file=cookies_file,
-            proxy_url=proxy_url,
-            playlist_mode=True,
-            selectors=selectors,
-            progress_hook=progress_hook,
-            job_id=job_id,
-            retry_detail="Playlist format unavailable. Retrying with alternative quality...",
-        )
+        if selector == YOUTUBE_API_PLAYLIST_SELECTOR:
+            info = _download_youtube_playlist_via_api(
+                job_id=job_id,
+                url=normalized,
+                temp_dir=temp_dir,
+                cookies_file=cookies_file,
+                proxy_url=proxy_url,
+            )
+        else:
+            selectors = _selector_chain(selector, label)
+            info = _download_with_selector_chain(
+                normalized=normalized,
+                output_template=output_template,
+                cookies_file=cookies_file,
+                proxy_url=proxy_url,
+                playlist_mode=True,
+                selectors=selectors,
+                progress_hook=progress_hook,
+                job_id=job_id,
+                retry_detail="Playlist format unavailable. Retrying with alternative quality...",
+            )
 
         media_files = _post_download_files(temp_dir)
         ensure_job_not_cancelled(job_id)
