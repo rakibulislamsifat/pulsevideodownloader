@@ -1,6 +1,7 @@
 import argparse
 import atexit
 import base64
+import functools
 import hashlib
 import importlib.metadata
 import logging
@@ -9,6 +10,7 @@ import os
 import re
 import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -20,15 +22,13 @@ from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlparse, urlsplit, urlunsplit
 
 import imageio_ffmpeg
-import yt_dlp
 from flask import Flask, Response, g, jsonify, render_template_string, request, send_file
 from redis import Redis
 from yt_dlp import YoutubeDL
+from yt_dlp.utils import DownloadError, ExtractorError
 
 
 APP = Flask(__name__)
-DOWNLOAD_DIR = Path(__file__).resolve().parent / "downloads"
-DOWNLOAD_DIR.mkdir(exist_ok=True)
 DB_PATH = Path(__file__).resolve().parent / "pulsedrop_jobs.sqlite3"
 
 logging.basicConfig(
@@ -80,6 +80,8 @@ def _db_connect() -> sqlite3.Connection:
 
 def init_db() -> None:
     with _db_connect() as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS jobs (
@@ -145,11 +147,7 @@ def persist_job(job: DownloadJob) -> None:
         )
 
 
-def load_job_from_db(job_id: str) -> DownloadJob | None:
-    with _db_connect() as conn:
-        row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
-    if not row:
-        return None
+def _job_from_row(row: sqlite3.Row) -> DownloadJob:
     return DownloadJob(
         job_id=row["job_id"],
         mode=row["mode"],
@@ -167,32 +165,21 @@ def load_job_from_db(job_id: str) -> DownloadJob | None:
     )
 
 
+def load_job_from_db(job_id: str) -> DownloadJob | None:
+    with _db_connect() as conn:
+        row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+    if not row:
+        return None
+    return _job_from_row(row)
+
+
 def list_recent_jobs(limit: int = 20) -> list[DownloadJob]:
     with _db_connect() as conn:
         rows = conn.execute(
             "SELECT * FROM jobs ORDER BY updated_at DESC LIMIT ?",
             (int(max(1, limit)),),
         ).fetchall()
-    jobs: list[DownloadJob] = []
-    for row in rows:
-        jobs.append(
-            DownloadJob(
-                job_id=row["job_id"],
-                mode=row["mode"],
-                status=row["status"],
-                progress_percent=float(row["progress_percent"]),
-                speed_text=row["speed_text"],
-                eta_text=row["eta_text"],
-                detail=row["detail"],
-                error=row["error"],
-                temp_dir=row["temp_dir"],
-                artifact_path=row["artifact_path"],
-                download_name=row["download_name"],
-                retry_count=int(row["retry_count"]),
-                created_at=float(row["created_at"]),
-            )
-        )
-    return jobs
+    return [_job_from_row(row) for row in rows]
 
 
 def delete_job_from_db(job_id: str) -> None:
@@ -232,11 +219,12 @@ def before_request_logging() -> None:
 
 @APP.after_request
 def after_request_logging(response: Response) -> Response:
+    rid = _request_id()
     elapsed_ms = int((time.time() - float(getattr(g, "request_start", time.time()))) * 1000)
-    response.headers["X-Request-ID"] = _request_id()
+    response.headers["X-Request-ID"] = rid
     LOGGER.info(
         "request_complete request_id=%s method=%s path=%s status=%s elapsed_ms=%s",
-        _request_id(),
+        rid,
         request.method,
         request.path,
         response.status_code,
@@ -298,15 +286,24 @@ def _redis_url() -> str | None:
     return (os.getenv("PULSEDROP_REDIS_URL") or os.getenv("REDIS_URL") or "").strip() or None
 
 
+_redis_lock = threading.Lock()
+_redis_client: Redis | None = None
+_redis_initialized = False
+
+
 def get_redis_connection() -> Redis | None:
-    redis_url = _redis_url()
-    if not redis_url:
-        return None
-    return Redis.from_url(redis_url)
-
-
-def get_job_queue() -> Redis | None:
-    return get_redis_connection()
+    """Single shared Redis client per process (avoids new pools on every request)."""
+    global _redis_client, _redis_initialized
+    if _redis_initialized:
+        return _redis_client
+    with _redis_lock:
+        if _redis_initialized:
+            return _redis_client
+        _redis_initialized = True
+        url = _redis_url()
+        if url:
+            _redis_client = Redis.from_url(url)
+        return _redis_client
 
 
 def enqueue_download_job(
@@ -318,7 +315,7 @@ def enqueue_download_job(
     cookies_file: str | None,
     proxy_url: str | None,
 ) -> bool:
-    redis_conn = get_job_queue()
+    redis_conn = get_redis_connection()
     if redis_conn is None:
         return False
     payload = {
@@ -361,6 +358,7 @@ def run_worker_loop() -> int:
     return 0
 
 
+@functools.lru_cache(maxsize=1)
 def detect_js_runtime() -> str | None:
     for runtime in ("node", "deno", "bun"):
         if shutil.which(runtime):
@@ -463,6 +461,25 @@ def _yt_dlp_version() -> str:
         return "unknown"
 
 
+@functools.lru_cache(maxsize=1)
+def _optional_python_extras() -> dict[str, bool]:
+    """Which optional libraries are installed (yt-dlp uses them for some sites / crypto / compression)."""
+    out: dict[str, bool] = {}
+    for label, mod in (
+        ("brotli", "brotli"),
+        ("pycryptodomex", "Cryptodome"),
+        ("websockets", "websockets"),
+        ("mutagen", "mutagen"),
+        ("certifi", "certifi"),
+    ):
+        try:
+            __import__(mod)
+            out[label] = True
+        except ImportError:
+            out[label] = False
+    return out
+
+
 def _resolve_proxy_url(user_proxy: str | None) -> str | None:
     # Priority: user-supplied > environment variable > None
     if user_proxy and (user_proxy := user_proxy.strip()):
@@ -478,399 +495,767 @@ init_db()
 
 HTML_TEMPLATE = """
 <!doctype html>
-<html lang=\"en\">
+<html lang="en">
 <head>
-  <meta charset=\"utf-8\">
-  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">
-  <title>PulseDrop Downloader</title>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0a0b0e">
+  <title>PulseDrop — Video downloader</title>
   <style>
-    @import url('https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;700&family=Sora:wght@600;700&display=swap');
+    @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap');
 
     :root {
-            --ink: #fdf7ed;
-            --muted: #dccfb8;
-            --bg-deep: #120f16;
-            --bg-mid: #23192c;
-            --line: rgba(255, 245, 224, 0.14);
-            --line-strong: rgba(255, 245, 224, 0.24);
-            --orange: #ff9f5a;
-            --mint: #5ff6b5;
-            --danger: #ff6868;
-            --card: rgba(255, 255, 255, 0.04);
-            --card-strong: rgba(255, 255, 255, 0.065);
-            --glow: 0 16px 48px rgba(255, 159, 90, 0.17);
-            --radius-xl: 24px;
-            --radius-lg: 16px;
+      --bg: #090a0c;
+      --surface: #12141a;
+      --surface-elevated: #181b22;
+      --border: rgba(255, 255, 255, 0.08);
+      --border-focus: rgba(59, 130, 246, 0.45);
+      --text: #f4f4f5;
+      --text-muted: #a1a1aa;
+      --accent: #3b82f6;
+      --accent-hover: #2563eb;
+      --accent-muted: rgba(59, 130, 246, 0.15);
+      --success: #22c55e;
+      --warning: #eab308;
+      --danger: #f87171;
+      --radius: 14px;
+      --radius-sm: 10px;
+      --font: "Plus Jakarta Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+      --shadow: 0 8px 30px rgba(0, 0, 0, 0.4);
     }
-    * { box-sizing: border-box; }
+
+    *, *::before, *::after { box-sizing: border-box; }
+    button, .btn, .tab, .row-action, .input {
+      touch-action: manipulation;
+    }
+    html { scroll-behavior: smooth; }
     body {
       margin: 0;
       min-height: 100vh;
-      color: var(--ink);
-      font-family: \"Space Grotesk\", \"Segoe UI\", sans-serif;
-      background:
-        radial-gradient(900px 500px at 8% -10%, rgba(255,147,79,0.22), transparent 60%),
-        radial-gradient(900px 500px at 100% 110%, rgba(86,243,154,0.18), transparent 62%),
-        linear-gradient(155deg, var(--bg-deep), var(--bg-mid));
-            padding: 24px;
-      display: grid;
-      place-items: center;
+      min-height: 100dvh;
+      font-family: var(--font);
+      color: var(--text);
+      background: var(--bg);
+      background-image:
+        radial-gradient(ellipse 100% 80% at 50% -30%, rgba(59, 130, 246, 0.14), transparent 55%),
+        radial-gradient(ellipse 60% 50% at 100% 0%, rgba(34, 197, 94, 0.06), transparent 50%);
+      padding:
+        max(clamp(12px, 3.5vw, 32px), env(safe-area-inset-top, 0px))
+        max(clamp(12px, 3.5vw, 32px), env(safe-area-inset-right, 0px))
+        max(clamp(12px, 3.5vw, 32px), env(safe-area-inset-bottom, 0px))
+        max(clamp(12px, 3.5vw, 32px), env(safe-area-inset-left, 0px));
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+      overflow-x: hidden;
     }
-    .shell {
-            position: relative;
-            overflow: hidden;
-            width: min(980px, 100%);
-            border-radius: var(--radius-xl);
-            padding: 28px;
-            border: 1px solid var(--line);
-            background: linear-gradient(180deg, rgba(255,255,255,0.075), rgba(255,255,255,0.028));
-      box-shadow: var(--glow);
-      backdrop-filter: blur(8px);
+
+    .skip-link {
+      position: absolute;
+      left: -9999px;
+      top: 0;
+      padding: 12px 16px;
+      background: var(--accent);
+      color: #fff;
+      font-weight: 600;
+      border-radius: var(--radius-sm);
+      z-index: 100;
     }
-        .shell::before {
-            content: "";
-            position: absolute;
-            inset: 0;
-            pointer-events: none;
-            background:
-                radial-gradient(450px 220px at 0% 0%, rgba(255, 159, 90, 0.1), transparent 70%),
-                radial-gradient(420px 220px at 100% 100%, rgba(95, 246, 181, 0.08), transparent 70%);
-            z-index: 0;
-        }
-        .shell > * {
-            position: relative;
-            z-index: 1;
-        }
-        .app-top {
-            margin-bottom: 12px;
-        }
-        .eyebrow {
-            display: inline-flex;
-            align-items: center;
-            gap: 8px;
-            margin-bottom: 8px;
-            color: #ffd3ab;
-            letter-spacing: 0.08em;
-            font-size: 0.74rem;
-            text-transform: uppercase;
-            border: 1px solid rgba(255, 159, 90, 0.35);
-            border-radius: 999px;
-            padding: 6px 10px;
-            background: rgba(255, 159, 90, 0.11);
-        }
-        .eyebrow-dot {
-            width: 7px;
-            height: 7px;
-            border-radius: 999px;
-            background: var(--mint);
-            box-shadow: 0 0 0 6px rgba(95, 246, 181, 0.12);
-        }
-    .title {
+    .skip-link:focus {
+      left: 16px;
+      top: 16px;
+    }
+
+    .app-shell {
+      max-width: 880px;
+      margin: 0 auto;
+    }
+
+    .app-header {
+      margin-bottom: 24px;
+    }
+    .product-kicker {
+      margin: 0 0 6px;
+      font-size: 0.6875rem;
+      font-weight: 700;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+      color: var(--text-muted);
+    }
+    .product-title {
+      margin: 0 0 10px;
+      font-size: clamp(1.625rem, 4vw, 2.125rem);
+      font-weight: 700;
+      letter-spacing: -0.03em;
+      line-height: 1.15;
+    }
+    .product-subtitle {
       margin: 0;
-      font-family: \"Sora\", \"Space Grotesk\", sans-serif;
-      font-size: clamp(1.8rem, 4.7vw, 3rem);
-      letter-spacing: 0.02em;
+      color: var(--text-muted);
+      font-size: 0.9375rem;
+      max-width: 48rem;
     }
-    .subtitle {
-            margin: 10px 0 16px;
-      color: var(--muted);
-            font-size: 1.02rem;
-            max-width: 66ch;
+
+    .badge-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 20px;
     }
-        .badge-row {
-            display: flex;
-            flex-wrap: wrap;
-            gap: 8px;
-            margin-bottom: 16px;
-        }
-        .badge {
-            display: inline-flex;
-            align-items: center;
-            gap: 8px;
-            padding: 7px 11px;
-            border-radius: 999px;
-            font-size: 0.8rem;
-            border: 1px solid var(--line);
-            color: var(--muted);
-            background: rgba(255,255,255,0.04);
-        }
-        .badge.ok { color: #b8ffd8; border-color: rgba(86, 243, 154, 0.52); }
-        .badge.warn { color: #ffd6a8; border-color: rgba(255, 193, 102, 0.5); }
-        .badge.err { color: #ffd0d0; border-color: rgba(255, 103, 103, 0.5); }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 12px;
+      border-radius: 999px;
+      font-size: 0.75rem;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: rgba(255, 255, 255, 0.03);
+      color: var(--text-muted);
+    }
+    .badge.ok { color: #86efac; border-color: rgba(34, 197, 94, 0.35); background: rgba(34, 197, 94, 0.08); }
+    .badge.warn { color: #fde047; border-color: rgba(234, 179, 8, 0.35); background: rgba(234, 179, 8, 0.08); }
+    .badge.err { color: #fca5a5; border-color: rgba(248, 113, 113, 0.35); background: rgba(248, 113, 113, 0.08); }
+
+    .tabs {
+      display: flex;
+      gap: 4px;
+      padding: 5px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      margin-bottom: 20px;
+      box-shadow: var(--shadow);
+    }
+    .tab {
+      flex: 1;
+      min-width: 0;
+      padding: 11px 12px;
+      border: none;
+      border-radius: var(--radius-sm);
+      background: transparent;
+      color: var(--text-muted);
+      font-family: inherit;
+      font-size: 0.8125rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: color 0.15s ease, background 0.15s ease, box-shadow 0.15s ease;
+    }
+    .tab:hover { color: var(--text); }
+    .tab:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+    .tab[aria-selected="true"] {
+      background: var(--surface-elevated);
+      color: var(--text);
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+    }
+
+    .tab-panel { display: none; animation: fadeIn 0.25s ease; }
+    .tab-panel.is-active { display: block; }
+    @keyframes fadeIn {
+      from { opacity: 0; transform: translateY(4px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+
     .section {
-            margin-top: 14px;
-      border: 1px solid var(--line);
-            border-radius: var(--radius-lg);
-            padding: 16px;
-            background:
-                linear-gradient(180deg, var(--card-strong), rgba(0, 0, 0, 0.2)),
-                radial-gradient(220px 90px at 0% 0%, rgba(255, 159, 90, 0.07), transparent 72%);
-            box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
-            animation: rise 0.45s ease both;
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: clamp(16px, 3vw, 22px);
+      background: var(--surface);
+      box-shadow: var(--shadow);
     }
-        .section:nth-of-type(2) { animation-delay: 0.05s; }
-        .section:nth-of-type(3) { animation-delay: 0.1s; }
-        .section:nth-of-type(4) { animation-delay: 0.15s; }
     .section h2 {
-            margin: 0 0 11px;
-      font-family: \"Sora\", \"Space Grotesk\", sans-serif;
-            font-size: 1.08rem;
-            letter-spacing: 0.01em;
-        }
-        .section-note {
-            margin-top: 10px;
-            color: var(--muted);
-            font-size: 0.88rem;
-            line-height: 1.42;
+      margin: 0 0 18px;
+      font-size: 0.8125rem;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--text-muted);
     }
-    .grid { display: grid; gap: 12px; }
+
+    .grid { display: grid; gap: 0; }
+    .field { margin-bottom: 16px; }
+    .field:last-of-type { margin-bottom: 0; }
+    .field-label {
+      display: block;
+      font-size: 0.6875rem;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--text-muted);
+      margin-bottom: 8px;
+    }
     .input {
       width: 100%;
-            background: rgba(7, 5, 9, 0.34);
-      color: var(--ink);
-      border: 1px solid var(--line);
-            border-radius: 13px;
-      padding: 13px 14px;
-      font-size: 1rem;
-      outline: none;
-      transition: border-color 0.2s ease, box-shadow 0.2s ease, background 0.2s ease;
+      padding: 12px 14px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      background: #0c0e12;
+      color: var(--text);
+      font-size: 0.9375rem;
+      font-family: inherit;
+      transition: border-color 0.15s ease, box-shadow 0.15s ease;
     }
+    .input::placeholder { color: #71717a; }
+    .input:hover { border-color: rgba(255, 255, 255, 0.12); }
     .input:focus {
-      border-color: rgba(86, 243, 154, 0.7);
-            box-shadow: 0 0 0 3px rgba(86, 243, 154, 0.15);
-            background: rgba(9, 7, 11, 0.4);
+      outline: none;
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px var(--accent-muted);
     }
-        .row { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; }
-        .stack-row {
-            display: flex;
-            gap: 8px;
-            align-items: center;
-        }
+
+    .row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      align-items: center;
+      justify-content: flex-start;
+      margin-top: 18px;
+    }
+    .stack-row {
+      display: flex;
+      gap: 10px;
+      align-items: stretch;
+    }
+    .stack-row .input { flex: 1; min-width: 0; }
+
     .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
       border: none;
-            border-radius: 12px;
-      padding: 12px 18px;
-            font-size: 0.95rem;
+      border-radius: var(--radius-sm);
+      padding: 12px 20px;
+      font-size: 0.875rem;
       font-weight: 700;
-      color: #1d130b;
+      font-family: inherit;
       cursor: pointer;
-      background: linear-gradient(135deg, #ffc166, var(--orange));
-      transition: transform 0.14s ease, box-shadow 0.2s ease, filter 0.2s ease;
-      box-shadow: 0 6px 18px rgba(255, 147, 79, 0.24);
+      transition: transform 0.12s ease, background 0.15s ease, box-shadow 0.15s ease, opacity 0.15s ease;
     }
-    .btn:hover {
+    .btn:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+    .btn-primary {
+      background: linear-gradient(180deg, var(--accent) 0%, var(--accent-hover) 100%);
+      color: #fff;
+      box-shadow: 0 2px 12px rgba(59, 130, 246, 0.35);
+    }
+    .btn-primary:hover:not(:disabled) {
+      filter: brightness(1.06);
       transform: translateY(-1px);
-      filter: brightness(1.03);
     }
-    .btn:active {
-      transform: translateY(0);
-    }
-    .btn:disabled {
-      opacity: 0.7;
+    .btn-primary:active:not(:disabled) { transform: translateY(0); }
+    .btn-primary:disabled {
+      opacity: 0.55;
       cursor: not-allowed;
       transform: none;
       box-shadow: none;
     }
-        .icon-btn {
-            min-width: 44px;
-            padding: 10px 14px;
-            font-size: 1.15rem;
-            line-height: 1;
-        }
-        .danger-btn {
-            margin-top: 10px;
-            color: #ffe9e9;
-            background: linear-gradient(135deg, #ff7a7a, #d94f4f);
-            box-shadow: 0 6px 18px rgba(217, 79, 79, 0.26);
-        }
-        .meta { color: var(--muted); display: grid; gap: 6px; font-size: 0.92rem; }
-        .meta-block { margin-top: 10px; }
-    .table-scroll { overflow-x: auto; }
-    table {
-            width: 100%; border-collapse: collapse; margin-top: 10px;
-            border: 1px solid var(--line); border-radius: 12px; overflow: hidden; font-size: 0.9rem;
-            background: rgba(0, 0, 0, 0.2);
+
+    .btn-ghost {
+      background: var(--surface-elevated);
+      color: var(--text);
+      border: 1px solid var(--border);
+      min-width: 48px;
+      padding-left: 16px;
+      padding-right: 16px;
+      font-size: 1.25rem;
+      line-height: 1;
     }
-    th, td { text-align: left; padding: 10px; border-bottom: 1px solid rgba(255, 255, 255, 0.08); }
-        th {
-            color: var(--muted);
-            background: rgba(255, 255, 255, 0.045);
-            font-weight: 600;
-            letter-spacing: 0.01em;
-        }
-    tr:hover td { background: rgba(255, 255, 255, 0.02); }
-    .hidden { display: none; }
+    .btn-ghost:hover:not(:disabled) {
+      background: rgba(255, 255, 255, 0.06);
+      border-color: rgba(255, 255, 255, 0.14);
+    }
+
+    .btn-danger {
+      margin-top: 14px;
+      width: 100%;
+      background: rgba(248, 113, 113, 0.12);
+      color: #fecaca;
+      border: 1px solid rgba(248, 113, 113, 0.35);
+    }
+    .btn-danger:hover:not(:disabled) {
+      background: rgba(248, 113, 113, 0.2);
+    }
+
+    .meta {
+      color: var(--text-muted);
+      font-size: 0.875rem;
+      line-height: 1.55;
+      margin-top: 14px;
+      padding: 12px 14px;
+      border-radius: var(--radius-sm);
+      background: rgba(255, 255, 255, 0.03);
+      border: 1px solid var(--border);
+      min-height: 1.25em;
+    }
+    .meta:empty { display: none; padding: 0; border: none; min-height: 0; margin: 0; }
+
+    .section-note {
+      margin-top: 16px;
+      padding-top: 16px;
+      border-top: 1px solid var(--border);
+      color: var(--text-muted);
+      font-size: 0.8125rem;
+      line-height: 1.5;
+    }
+
+    .table-scroll {
+      overflow-x: auto;
+      margin-top: 14px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.875rem;
+      background: #0c0e12;
+    }
+    th, td {
+      text-align: left;
+      padding: 12px 14px;
+      border-bottom: 1px solid var(--border);
+    }
+    th {
+      font-weight: 600;
+      color: var(--text-muted);
+      font-size: 0.75rem;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      background: rgba(255, 255, 255, 0.03);
+    }
+    tr:last-child td { border-bottom: none; }
+    tbody tr:hover td { background: rgba(255, 255, 255, 0.02); }
+
     .row-action {
-      border: none; border-radius: 10px; background: linear-gradient(135deg, #5af2b6, #8affcf);
-      color: #1b150f; font-weight: 700; padding: 8px 10px; cursor: pointer;
-      transition: transform 0.14s ease, filter 0.2s ease;
+      border: 1px solid rgba(59, 130, 246, 0.45);
+      border-radius: var(--radius-sm);
+      background: rgba(59, 130, 246, 0.12);
+      color: #93c5fd;
+      font-weight: 700;
+      font-size: 0.8125rem;
+      padding: 8px 14px;
+      cursor: pointer;
+      font-family: inherit;
+      transition: background 0.15s ease, border-color 0.15s ease;
     }
     .row-action:hover {
-      transform: translateY(-1px);
-      filter: brightness(1.03);
+      background: rgba(59, 130, 246, 0.22);
+      border-color: rgba(59, 130, 246, 0.65);
     }
-        .queue-wrap {
-            margin-top: 10px;
-            padding: 11px;
-            border: 1px dashed var(--line-strong);
-            border-radius: 12px;
-            background: rgba(255, 255, 255, 0.02);
-        }
-        .queue-title {
-            font-size: 0.84rem;
-            color: var(--muted);
-            letter-spacing: 0.04em;
-            text-transform: uppercase;
-        }
-        .queue-list {
-            margin-top: 6px;
-            max-height: 200px;
-            overflow-y: auto;
-            display: grid;
-            gap: 7px;
-        }
-    .progress-wrap { margin-top: 10px; }
-        .progress-bar { height: 12px; border-radius: 999px; background: rgba(255,255,255,0.12); overflow: hidden; }
-    .progress-fill { height: 100%; width: 0%; background: linear-gradient(90deg, var(--mint), #84ffc7); }
-        @keyframes rise {
-            from {
-                opacity: 0;
-                transform: translateY(8px);
-            }
-            to {
-                opacity: 1;
-                transform: translateY(0);
-            }
-        }
+    .row-action:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    .hidden { display: none !important; }
+
+    .queue-wrap {
+      margin-top: 14px;
+      padding: 14px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      background: rgba(255, 255, 255, 0.02);
+    }
+    .queue-title {
+      font-size: 0.6875rem;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--text-muted);
+    }
+    .queue-list {
+      margin-top: 10px;
+      max-height: 200px;
+      overflow-y: auto;
+      display: grid;
+      gap: 8px;
+    }
+    .queue-item {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      padding: 10px 12px;
+      border-radius: var(--radius-sm);
+      background: var(--surface-elevated);
+      border: 1px solid var(--border);
+      font-size: 0.8125rem;
+    }
+    .queue-item-url {
+      word-break: break-all;
+      color: var(--text-muted);
+    }
+    .queue-item-remove {
+      flex-shrink: 0;
+      padding: 6px 10px;
+      font-size: 0.75rem;
+      font-weight: 600;
+      font-family: inherit;
+      border: none;
+      border-radius: 8px;
+      cursor: pointer;
+      background: rgba(248, 113, 113, 0.15);
+      color: #fecaca;
+    }
+    .queue-item-remove:hover { background: rgba(248, 113, 113, 0.28); }
+
+    .progress-wrap { margin-top: 16px; }
+    .progress-bar {
+      height: 8px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.08);
+      overflow: hidden;
+      margin-top: 10px;
+    }
+    .progress-fill {
+      height: 100%;
+      width: 0%;
+      border-radius: 999px;
+      background: linear-gradient(90deg, var(--accent), #60a5fa);
+      transition: width 0.35s ease;
+    }
+    #single-progress-text,
+    #playlist-progress-text,
+    #direct-progress-text {
+      font-size: 0.8125rem;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .link-download {
+      color: #93c5fd;
+      font-weight: 600;
+      text-decoration: underline;
+      text-underline-offset: 3px;
+    }
+    .link-download:hover { color: #bfdbfe; }
+
+    .app-footer {
+      margin-top: 32px;
+      padding-top: 20px;
+      border-top: 1px solid var(--border);
+      font-size: 0.75rem;
+      color: var(--text-muted);
+      line-height: 1.55;
+      text-align: center;
+    }
+
+    /* Mobile-first: touch targets, no horizontal scroll, readable tables */
     @media (max-width: 768px) {
-            body { padding: 10px; place-items: stretch; }
-            .shell { width: 100%; border-radius: 14px; padding: 14px; }
-      .section { padding: 12px; }
-      .row { flex-direction: column; align-items: stretch; }
-      .btn { width: 100%; padding: 12px 14px; }
-            .icon-btn { width: 100%; }
-            .stack-row { flex-direction: column; align-items: stretch; }
-      .row-action { width: 100%; }
+      .app-header { margin-bottom: 18px; }
+      .product-subtitle { font-size: 0.875rem; }
+      .badge-row {
+        flex-wrap: nowrap;
+        overflow-x: auto;
+        -webkit-overflow-scrolling: touch;
+        gap: 8px;
+        padding-bottom: 4px;
+        margin-left: -2px;
+        margin-right: -2px;
+        padding-left: 2px;
+        padding-right: 2px;
+        scrollbar-width: none;
+      }
+      .badge-row::-webkit-scrollbar { display: none; }
+      .badge { flex: 0 0 auto; white-space: nowrap; }
+
+      .tabs {
+        flex-direction: row;
+        flex-wrap: nowrap;
+        overflow-x: auto;
+        -webkit-overflow-scrolling: touch;
+        gap: 6px;
+        padding: 6px;
+        scroll-snap-type: x mandatory;
+        scrollbar-width: none;
+      }
+      .tabs::-webkit-scrollbar { height: 0; }
+      .tab {
+        flex: 1 0 auto;
+        min-width: min(42%, 11rem);
+        max-width: 12rem;
+        min-height: 48px;
+        padding: 12px 14px;
+        font-size: 0.8125rem;
+        scroll-snap-align: start;
+      }
+
+      .section { padding: 14px; }
+      .section h2 { margin-bottom: 14px; }
+      .section-note { font-size: 0.8125rem; }
+
+      .input {
+        font-size: 16px;
+        min-height: 48px;
+        padding: 12px 14px;
+      }
+
+      .row {
+        flex-direction: column;
+        align-items: stretch;
+        margin-top: 14px;
+      }
+      .btn-primary {
+        width: 100%;
+        min-height: 48px;
+        padding: 14px 18px;
+        font-size: 0.9375rem;
+      }
+      .stack-row {
+        flex-direction: column;
+        align-items: stretch;
+        gap: 10px;
+      }
+      .btn-ghost {
+        width: 100%;
+        min-height: 48px;
+        font-size: 1.35rem;
+      }
+
+      .meta {
+        font-size: 0.8125rem;
+        padding: 12px;
+        word-break: break-word;
+        overflow-wrap: anywhere;
+      }
+
+      .table-scroll {
+        overflow-x: visible;
+        margin-left: -2px;
+        margin-right: -2px;
+        padding-left: 2px;
+        padding-right: 2px;
+        border: none;
+      }
       table, thead, tbody, th, td, tr { display: block; width: 100%; }
       thead { display: none; }
-      table { border: none; margin-top: 8px; }
+      table { border: none; background: transparent; }
+      tbody { display: flex; flex-direction: column; gap: 12px; }
       tr {
-        border: 1px solid var(--line);
-        border-radius: 12px;
-        background: var(--card);
-        margin-bottom: 10px;
-        padding: 8px;
+        border: 1px solid var(--border);
+        border-radius: var(--radius-sm);
+        background: #0c0e12;
+        padding: 0;
+        overflow: hidden;
       }
       td {
         border: none;
-        padding: 6px 4px;
+        padding: 12px 14px;
         display: flex;
-        justify-content: space-between;
         gap: 10px;
-        align-items: center;
-        font-size: 0.86rem;
       }
+      td + td { border-top: 1px solid var(--border); }
       td::before {
         content: attr(data-label);
-        color: var(--muted);
-        font-size: 0.78rem;
+        color: var(--text-muted);
+        font-size: 0.6875rem;
+        font-weight: 700;
+        text-transform: uppercase;
+        letter-spacing: 0.05em;
+      }
+      /* Label + value on one row for data cells; action column stacks full-width button */
+      tr td:not(:last-child) {
+        flex-direction: row;
+        flex-wrap: wrap;
+        justify-content: space-between;
+        align-items: center;
+        gap: 8px;
+      }
+      tr td:not(:last-child)::before {
+        flex: 0 0 auto;
+        max-width: 46%;
+      }
+      tr td:last-child {
+        flex-direction: column;
+        align-items: stretch;
+      }
+      td .row-action {
+        width: 100%;
+        min-height: 48px;
+        padding: 12px 16px;
+        font-size: 0.875rem;
+      }
+      tbody tr:hover td { background: transparent; }
+
+      .progress-wrap { margin-top: 10px; }
+      .progress-bar { height: 10px; margin-top: 8px; }
+      #single-progress-text,
+      #playlist-progress-text,
+      #direct-progress-text {
+        font-size: 0.75rem;
+        line-height: 1.45;
+      }
+
+      .queue-list { max-height: min(40vh, 240px); }
+      .queue-item {
+        flex-direction: column;
+        align-items: stretch;
+        gap: 10px;
+      }
+      .queue-item-remove {
+        width: 100%;
+        min-height: 44px;
+        padding: 10px 12px;
+      }
+
+      .btn-danger {
+        margin-top: 12px;
+        min-height: 48px;
+        padding: 14px 16px;
+      }
+
+      .app-footer {
+        margin-top: 24px;
+        padding-top: 16px;
+        font-size: 0.6875rem;
+        padding-left: env(safe-area-inset-left, 0);
+        padding-right: env(safe-area-inset-right, 0);
       }
     }
-    @media (max-width: 520px) {
-      .subtitle { font-size: 0.92rem; }
-      .input { font-size: 0.94rem; padding: 11px 12px; }
-      .badge { font-size: 0.76rem; }
+
+    @media (max-width: 380px) {
+      .tab {
+        min-width: 9.5rem;
+        font-size: 0.75rem;
+        padding: 12px 10px;
+      }
+      .product-title { font-size: 1.5rem; }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+      }
+      html { scroll-behavior: auto; }
     }
   </style>
 </head>
 <body>
-  <div class=\"shell\">
-        <div class=\"app-top\">
-            <span class=\"eyebrow\"><span class=\"eyebrow-dot\"></span>Pro Download Console</span>
-        </div>
-    <h1 class=\"title\">PulseDrop Downloader</h1>
-        <p class=\"subtitle\">Pick quality first, then download with a stable browser-native flow for single videos, playlists, and direct links.</p>
-        <div class=\"badge-row\" id=\"health-badges\"></div>
+  <a class="skip-link" href="#main-content">Skip to content</a>
+  <div class="app-shell">
+    <header class="app-header">
+      <p class="product-kicker">Self-hosted media</p>
+      <h1 class="product-title">PulseDrop</h1>
+      <p class="product-subtitle">Fetch qualities, then download in your browser — single videos, playlists (ZIP), or direct links with a queue.</p>
+      <div class="badge-row" id="health-badges" aria-live="polite"></div>
+    </header>
 
-    <section class=\"section\">
-      <h2>Single Video Downloader</h2>
-      <form id=\"quality-form\" class=\"grid\">
-        <input id=\"video-url\" class=\"input\" type=\"text\" placeholder=\"Paste YouTube / Facebook / Instagram / TikTok video link\" required>
-                <input id=\"net-proxy\" class=\"input\" type=\"text\" placeholder=\"Optional proxy (e.g. http://127.0.0.1:7890)\">
-                <input id=\"net-cookies\" class=\"input\" type=\"text\" placeholder=\"Optional cookies.txt full path (e.g. E:/Javascript/Python/cookies.txt)\">
-        <div class=\"row\"><button class=\"btn\" type=\"submit\">Show Available Quality</button></div>
-      </form>
+    <nav class="tabs" role="tablist" aria-label="Download mode">
+      <button type="button" class="tab" role="tab" id="tab-single" aria-selected="true" aria-controls="tab-panel-single">Single video</button>
+      <button type="button" class="tab" role="tab" id="tab-playlist" aria-selected="false" aria-controls="tab-panel-playlist">Playlist</button>
+      <button type="button" class="tab" role="tab" id="tab-direct" aria-selected="false" aria-controls="tab-panel-direct">Direct link</button>
+    </nav>
 
-            <div id=\"quality-info\" class=\"meta meta-block\"></div>
-      <div id=\"quality-table-wrap\" class=\"hidden\">
-        <div class=\"table-scroll\">
-          <table>
-            <thead><tr><th>Quality</th><th>Estimated Size</th><th>Action</th></tr></thead>
-            <tbody id=\"quality-table-body\"></tbody>
-          </table>
-        </div>
-      </div>
-
-      <div id=\"single-progress\" class=\"progress-wrap hidden\">
-        <div class=\"meta\" id=\"single-progress-text\">Preparing...</div>
-        <div class=\"progress-bar\"><div id=\"single-progress-fill\" class=\"progress-fill\"></div></div>
-      </div>
-    </section>
-
-    <section class=\"section\">
-            <h2>Playlist Downloader</h2>
-      <form id=\"playlist-form\" class=\"grid\">
-        <input id=\"playlist-url\" class=\"input\" type=\"text\" placeholder=\"Paste playlist link\" required>
-                <div class=\"row\"><button class=\"btn\" type=\"submit\">Show Playlist Quality</button></div>
-      </form>
-            <div id=\"playlist-info\" class=\"meta meta-block\"></div>
-            <div id=\"playlist-table-wrap\" class=\"hidden\">
-                <div class=\"table-scroll\">
-                    <table>
-                        <thead><tr><th>Quality</th><th>Per Video</th><th>Approx Total</th><th>Action</th></tr></thead>
-                        <tbody id=\"playlist-table-body\"></tbody>
-                    </table>
-                </div>
+    <main id="main-content">
+      <div id="tab-panel-single" class="tab-panel is-active" role="tabpanel" aria-labelledby="tab-single">
+        <section class="section">
+          <h2>Video URL</h2>
+          <form id="quality-form" class="grid" novalidate>
+            <div class="field">
+              <label class="field-label" for="video-url">Link</label>
+              <input id="video-url" class="input" type="url" inputmode="url" autocomplete="url" placeholder="https://… (YouTube, Facebook, Instagram, TikTok)" required>
             </div>
-      <div id=\"playlist-progress\" class=\"progress-wrap hidden\">
-        <div class=\"meta\" id=\"playlist-progress-text\">Preparing...</div>
-        <div class=\"progress-bar\"><div id=\"playlist-progress-fill\" class=\"progress-fill\"></div></div>
-      </div>
-            <div class=\"section-note\">Playlist is downloaded sequentially and returned as a single ZIP file.</div>
-    </section>
-
-    <section class=\"section\">
-      <h2>Any Video Downloader (Direct Link)</h2>
-      <form id=\"direct-form\" class=\"grid\">
-                <div class=\"stack-row\">
-                    <input id=\"direct-url\" class=\"input\" type=\"text\" placeholder=\"Paste any direct/public video page or file link\" required>
-                    <button type=\"button\" id=\"direct-add-btn\" class=\"btn icon-btn\" title=\"Add another URL to queue\">+</button>
-        </div>
-                <div id=\"direct-queue-wrap\" class=\"queue-wrap hidden\">
-                    <strong class=\"queue-title\">Queue</strong>
-                    <div id=\"direct-queue-list\" class=\"queue-list\"></div>
-        </div>
-        <div class=\"row\"><button class=\"btn\" type=\"submit\" id=\"direct-submit-btn\">Show Quality + Size</button></div>
-      </form>
-            <div id=\"direct-info\" class=\"meta meta-block\"></div>
-            <div id=\"direct-table-wrap\" class=\"hidden\">
-                <div class=\"table-scroll\">
-                    <table>
-                        <thead><tr><th>Quality</th><th>Estimated Size</th><th>Action</th></tr></thead>
-                        <tbody id=\"direct-table-body\"></tbody>
-                    </table>
-                </div>
+            <div class="row">
+              <button class="btn btn-primary" type="submit">Load qualities</button>
             </div>
-      <div id=\"direct-progress\" class=\"progress-wrap hidden\">
-        <div class=\"meta\" id=\"direct-progress-text\">Preparing...</div>
-        <div class=\"progress-bar\"><div id=\"direct-progress-fill\" class=\"progress-fill\"></div></div>
-                <button type=\"button\" id=\"direct-cancel-btn\" class=\"btn danger-btn\">Cancel Download</button>
+          </form>
+          <div id="quality-info" class="meta meta-block"></div>
+          <div id="quality-table-wrap" class="hidden">
+            <div class="table-scroll">
+              <table>
+                <thead><tr><th>Quality</th><th>Est. size</th><th></th></tr></thead>
+                <tbody id="quality-table-body"></tbody>
+              </table>
+            </div>
+          </div>
+          <div id="single-progress" class="progress-wrap hidden">
+            <div class="meta" id="single-progress-text">Preparing…</div>
+            <div class="progress-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div id="single-progress-fill" class="progress-fill"></div></div>
+          </div>
+        </section>
       </div>
-            <div class=\"section-note\">Use this when you only have a public video page or direct file URL. Add multiple links with <strong>+</strong> to process in queue.</div>
-    </section>
+
+      <div id="tab-panel-playlist" class="tab-panel" role="tabpanel" aria-labelledby="tab-playlist">
+        <section class="section">
+          <h2>Playlist URL</h2>
+          <form id="playlist-form" class="grid" novalidate>
+            <div class="field">
+              <label class="field-label" for="playlist-url">Link</label>
+              <input id="playlist-url" class="input" type="url" inputmode="url" placeholder="https://… (playlist)" required>
+            </div>
+            <div class="row">
+              <button class="btn btn-primary" type="submit">Load playlist qualities</button>
+            </div>
+          </form>
+          <div id="playlist-info" class="meta meta-block"></div>
+          <div id="playlist-table-wrap" class="hidden">
+            <div class="table-scroll">
+              <table>
+                <thead><tr><th>Quality</th><th>Per video</th><th>Approx. total</th><th></th></tr></thead>
+                <tbody id="playlist-table-body"></tbody>
+              </table>
+            </div>
+          </div>
+          <div id="playlist-progress" class="progress-wrap hidden">
+            <div class="meta" id="playlist-progress-text">Preparing…</div>
+            <div class="progress-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div id="playlist-progress-fill" class="progress-fill"></div></div>
+          </div>
+          <p class="section-note">Videos are fetched in order and delivered as one <strong>ZIP</strong> download.</p>
+        </section>
+      </div>
+
+      <div id="tab-panel-direct" class="tab-panel" role="tabpanel" aria-labelledby="tab-direct">
+        <section class="section">
+          <h2>Direct URL</h2>
+          <form id="direct-form" class="grid" novalidate>
+            <div class="field">
+              <label class="field-label" for="direct-url">Page or file URL</label>
+              <div class="stack-row">
+                <input id="direct-url" class="input" type="url" inputmode="url" placeholder="https://…" required>
+                <button type="button" id="direct-add-btn" class="btn btn-ghost" title="Add to queue">+</button>
+              </div>
+            </div>
+            <div id="direct-queue-wrap" class="queue-wrap hidden">
+              <strong class="queue-title">Queue</strong>
+              <div id="direct-queue-list" class="queue-list"></div>
+            </div>
+            <div class="row">
+              <button class="btn btn-primary" type="submit" id="direct-submit-btn">Load qualities</button>
+            </div>
+          </form>
+          <div id="direct-info" class="meta meta-block"></div>
+          <div id="direct-table-wrap" class="hidden">
+            <div class="table-scroll">
+              <table>
+                <thead><tr><th>Quality</th><th>Est. size</th><th></th></tr></thead>
+                <tbody id="direct-table-body"></tbody>
+              </table>
+            </div>
+          </div>
+          <div id="direct-progress" class="progress-wrap hidden">
+            <div class="meta" id="direct-progress-text">Preparing…</div>
+            <div class="progress-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div id="direct-progress-fill" class="progress-fill"></div></div>
+            <button type="button" id="direct-cancel-btn" class="btn btn-danger">Cancel download</button>
+          </div>
+          <p class="section-note">Queue multiple URLs with <strong>+</strong>; each link runs in order after the previous finishes.</p>
+        </section>
+      </div>
+    </main>
+
+    <footer class="app-footer">
+      For personal / permitted content only. Ensure you comply with site terms and copyright law.
+    </footer>
   </div>
 
   <script>
+    const DEFAULT_SELECTOR = 'bestvideo*+bestaudio/best[vcodec!=none][acodec!=none]/bestvideo+bestaudio/best[vcodec!=none]+bestaudio/';
     const qualityForm = document.getElementById('quality-form');
     const qualityInfo = document.getElementById('quality-info');
     const qualityWrap = document.getElementById('quality-table-wrap');
@@ -951,8 +1336,7 @@ HTML_TEMPLATE = """
       const link = document.createElement('a');
       link.href = '/download-result/' + encodeURIComponent(jobId);
       link.textContent = 'Download file';
-      link.style.color = '#7be7bb';
-      link.style.textDecoration = 'underline';
+      link.className = 'link-download';
       textNode.appendChild(link);
     }
 
@@ -1011,12 +1395,6 @@ HTML_TEMPLATE = """
             } catch (err) {
                 showBadges([{ label: 'Service', value: 'Offline', level: 'err' }]);
             }
-        }
-
-        function netOptions() {
-            const proxy = (document.getElementById('net-proxy').value || '').trim();
-            const cookies = (document.getElementById('net-cookies').value || '').trim();
-            return { proxy, cookies };
         }
 
         async function fetchJsonWithTimeout(url, options = {}, timeoutMs = 18000) {
@@ -1087,7 +1465,10 @@ HTML_TEMPLATE = """
           const state = await resp.json();
           if (!resp.ok) throw new Error(state.error || 'Status check failed');
 
-          fill.style.width = Math.max(0, Math.min(100, state.progress_percent || 0)) + '%';
+          const pct = Math.max(0, Math.min(100, state.progress_percent || 0));
+          fill.style.width = pct + '%';
+          const barEl = fill.closest('[role="progressbar"]');
+          if (barEl) barEl.setAttribute('aria-valuenow', String(Math.round(pct)));
           const retryNote = state.retry_count ? ` | retries ${state.retry_count}` : '';
           text.textContent = `${state.status} | ${state.progress_percent.toFixed(1)}% | ${state.speed_text} | ETA ${state.eta_text}${retryNote} | ${state.detail}`;
 
@@ -1192,7 +1573,6 @@ HTML_TEMPLATE = """
             url,
             selector: row.selector,
             label: row.label,
-                        ...netOptions(),
           }, 'single');
         };
 
@@ -1202,6 +1582,11 @@ HTML_TEMPLATE = """
         tr.appendChild(action);
         qualityBody.appendChild(tr);
       }
+    }
+
+    function renderSingleAutoFallback(url, label = 'Best Available (auto)') {
+      renderRows(url, [{ label, size_text: 'Auto', selector: DEFAULT_SELECTOR }]);
+      qualityWrap.classList.remove('hidden');
     }
 
         function renderPlaylistRows(url, rows) {
@@ -1232,7 +1617,6 @@ HTML_TEMPLATE = """
                         url,
                         selector: row.selector,
                         label: row.label,
-                        ...netOptions(),
                     }, 'playlist');
                 };
 
@@ -1243,6 +1627,11 @@ HTML_TEMPLATE = """
                 tr.appendChild(action);
                 playlistBody.appendChild(tr);
             }
+        }
+
+        function renderPlaylistAutoFallback(url, label = 'Best Available (auto)') {
+            renderPlaylistRows(url, [{ label, size_text: 'Auto', total_size_text: 'Unknown', selector: DEFAULT_SELECTOR }]);
+            playlistWrap.classList.remove('hidden');
         }
 
         function renderDirectRows(url, rows) {
@@ -1270,7 +1659,6 @@ HTML_TEMPLATE = """
                         url,
                         selector: row.selector,
                         label: row.label,
-                        ...netOptions(),
                     };
                     const resp = await fetch('/start-download', {
                         method: 'POST',
@@ -1296,6 +1684,11 @@ HTML_TEMPLATE = """
             }
         }
 
+        function renderDirectAutoFallback(url, label = 'Best Available (auto)') {
+            renderDirectRows(url, [{ label, size_text: 'Auto', selector: DEFAULT_SELECTOR }]);
+            directWrap.classList.remove('hidden');
+        }
+
     qualityForm.addEventListener('submit', async (ev) => {
       ev.preventDefault();
       qualityWrap.classList.add('hidden');
@@ -1308,12 +1701,13 @@ HTML_TEMPLATE = """
                 const { resp, data, retried } = await fetchJsonWithOneRetry('/qualities', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ url, ...netOptions() })
+                    body: JSON.stringify({ url })
                 }, 18000, 32000);
 
         if (!resp.ok) {
                     const req = data.request_id ? ` [request ${data.request_id}]` : '';
-                    qualityInfo.textContent = (data.error || 'Unable to read quality list') + req;
+                    qualityInfo.textContent = (data.error || 'Unable to read quality list') + req + ' | Showing auto mode.';
+                    renderSingleAutoFallback(url, 'Best Available (auto-retry)');
           return;
         }
 
@@ -1325,8 +1719,9 @@ HTML_TEMPLATE = """
         qualityWrap.classList.remove('hidden');
       } catch (err) {
         qualityInfo.textContent = (err && err.name === 'AbortError')
-                    ? 'Quality lookup timed out twice. Add cookies.txt path in Network options (or place cookies.txt beside hello.py) and retry.'
+                    ? 'Quality lookup timed out twice. If the site needs auth, configure cookies on the server (e.g. cookies.txt beside hello.py) and retry.'
           : 'Request failed. Please try again.';
+        renderSingleAutoFallback(url, 'Best Available (auto fallback)');
       } finally {
         qualitySubmit.disabled = false;
       }
@@ -1343,11 +1738,12 @@ HTML_TEMPLATE = """
                 const { resp, data, retried } = await fetchJsonWithOneRetry('/playlist-qualities', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ url, ...netOptions() })
+                    body: JSON.stringify({ url })
                 }, 22000, 38000);
                 if (!resp.ok) {
                     const req = data.request_id ? ` [request ${data.request_id}]` : '';
-                    playlistInfo.textContent = (data.error || 'Unable to read playlist quality list') + req;
+                    playlistInfo.textContent = (data.error || 'Unable to read playlist quality list') + req + ' | Showing auto mode.';
+                    renderPlaylistAutoFallback(url, 'Best Available (auto-retry)');
                     return;
                 }
 
@@ -1360,8 +1756,9 @@ HTML_TEMPLATE = """
                 playlistWrap.classList.remove('hidden');
       } catch (err) {
                 playlistInfo.textContent = (err && err.name === 'AbortError')
-                                    ? 'Playlist quality lookup timed out twice. Add cookies.txt path in Network options (or place cookies.txt beside hello.py) and retry.'
+                                    ? 'Playlist quality lookup timed out twice. Configure cookies on the server if needed, then retry.'
                   : 'Request failed. Please try again.';
+                renderPlaylistAutoFallback(url, 'Best Available (auto fallback)');
       } finally {
                 playlistSubmit.disabled = false;
       }
@@ -1411,28 +1808,15 @@ HTML_TEMPLATE = """
       
       for (const item of queue) {
         const itemDiv = document.createElement('div');
-        itemDiv.style.display = 'flex';
-        itemDiv.style.justifyContent = 'space-between';
-        itemDiv.style.alignItems = 'center';
-        itemDiv.style.padding = '5px';
-        itemDiv.style.marginBottom = '5px';
-        itemDiv.style.backgroundColor = '#f5f5f5';
-        itemDiv.style.borderRadius = '3px';
-        itemDiv.style.fontSize = '12px';
-        
+        itemDiv.className = 'queue-item';
         const urlSpan = document.createElement('span');
-        urlSpan.textContent = item.url.length > 60 ? item.url.substring(0, 60) + '...' : item.url;
-        
+        urlSpan.className = 'queue-item-url';
+        urlSpan.textContent = item.url.length > 72 ? item.url.substring(0, 72) + '…' : item.url;
         const removeBtn = document.createElement('button');
-        removeBtn.textContent = '✕';
+        removeBtn.className = 'queue-item-remove';
         removeBtn.type = 'button';
-        removeBtn.style.padding = '2px 8px';
-        removeBtn.style.fontSize = '12px';
-        removeBtn.style.backgroundColor = '#ff4444';
-        removeBtn.style.color = 'white';
-        removeBtn.style.border = 'none';
-        removeBtn.style.borderRadius = '3px';
-        removeBtn.style.cursor = 'pointer';
+        removeBtn.textContent = 'Remove';
+        removeBtn.setAttribute('aria-label', 'Remove from queue');
         removeBtn.onclick = () => removeFromDirectQueue(item.id);
         
         itemDiv.appendChild(urlSpan);
@@ -1455,11 +1839,12 @@ HTML_TEMPLATE = """
         const { resp, data } = await fetchJsonWithTimeout('/direct-qualities', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ url: item.url, ...netOptions() })
+          body: JSON.stringify({ url: item.url })
         }, 18000);
         if (!resp.ok) {
           const req = data.request_id ? ` [request ${data.request_id}]` : '';
-          directInfo.textContent = `Failed: ${data.error || 'Unable to read quality list'}${req}`;
+          directInfo.textContent = `Failed: ${data.error || 'Unable to read quality list'}${req} | Showing auto mode.`;
+          renderDirectAutoFallback(item.url, 'Best Available (auto-retry)');
           // Continue to next in queue
           setTimeout(() => processDirectQueue(), 2000);
           return;
@@ -1470,7 +1855,8 @@ HTML_TEMPLATE = """
         renderDirectRows(item.url, data.qualities);
         directWrap.classList.remove('hidden');
       } catch (err) {
-        directInfo.textContent = 'Request failed. Trying next in queue...';
+        directInfo.textContent = 'Request failed. Showing auto mode, then trying next in queue...';
+        renderDirectAutoFallback(item.url, 'Best Available (auto fallback)');
         setTimeout(() => processDirectQueue(), 2000);
       }
     }
@@ -1542,6 +1928,27 @@ HTML_TEMPLATE = """
       }
     }
     
+    function initTabs() {
+      const tabs = document.querySelectorAll('[role="tab"]');
+      const byId = {
+        'tab-panel-single': document.getElementById('tab-panel-single'),
+        'tab-panel-playlist': document.getElementById('tab-panel-playlist'),
+        'tab-panel-direct': document.getElementById('tab-panel-direct'),
+      };
+      tabs.forEach((tab) => {
+        tab.addEventListener('click', () => {
+          const panelId = tab.getAttribute('aria-controls');
+          tabs.forEach((t) => t.setAttribute('aria-selected', t === tab ? 'true' : 'false'));
+          Object.entries(byId).forEach(([id, el]) => {
+            if (!el) return;
+            el.classList.toggle('is-active', id === panelId);
+          });
+        });
+      });
+    }
+
+    initTabs();
+
     // Restore queue UI on page load
     updateDirectQueueUI();
     restoreActiveJobs();
@@ -1549,17 +1956,96 @@ HTML_TEMPLATE = """
   </script>
 </body>
 </html>
+
 """
 
 
+@functools.lru_cache(maxsize=1)
 def resolve_ffmpeg_location() -> str | None:
+    candidates: list[str] = []
     system_ffmpeg = shutil.which("ffmpeg")
     if system_ffmpeg:
-        return system_ffmpeg
+        candidates.append(system_ffmpeg)
     try:
-        return imageio_ffmpeg.get_ffmpeg_exe()
+        bundled = imageio_ffmpeg.get_ffmpeg_exe()
+        if bundled:
+            candidates.append(bundled)
     except Exception:
+        pass
+
+    for cand in candidates:
+        try:
+            probe = subprocess.run([cand, "-version"], capture_output=True, text=True, timeout=10)
+            if probe.returncode == 0:
+                return cand
+        except (OSError, subprocess.SubprocessError, ValueError):
+            continue
+    return None
+
+
+@functools.lru_cache(maxsize=1)
+def _aria2c_path() -> str | None:
+    return shutil.which("aria2c")
+
+
+@functools.lru_cache(maxsize=1)
+def _ffprobe_exe() -> str | None:
+    ff = resolve_ffmpeg_location()
+    if ff:
+        parent = Path(ff).parent
+        name = "ffprobe.exe" if sys.platform == "win32" else "ffprobe"
+        cand = parent / name
+        if cand.is_file():
+            return str(cand)
+    return shutil.which("ffprobe")
+
+
+@functools.lru_cache(maxsize=512)
+def _file_has_audio_stream(path_str: str) -> bool | None:
+    """True if container has an audio stream. None if ffprobe missing or failed."""
+    probe = _ffprobe_exe()
+    if not probe:
         return None
+    try:
+        r = subprocess.run(
+            [
+                probe,
+                "-v",
+                "error",
+                "-select_streams",
+                "a",
+                "-show_entries",
+                "stream=index",
+                "-of",
+                "csv=p=0",
+                path_str,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if r.returncode != 0:
+            return None
+        return bool(r.stdout.strip())
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+def _best_video_with_audio_preference(candidates: list[Path]) -> Path | None:
+    """Prefer the largest video file that ffprobe reports has audio."""
+    if not candidates:
+        return None
+    best: Path | None = None
+    best_key: tuple[int, int] = (-1, -1)
+    for p in candidates:
+        ha = _file_has_audio_stream(str(p))
+        rank = 2 if ha is True else (1 if ha is None else 0)
+        sz = p.stat().st_size
+        key = (rank, sz)
+        if key > best_key:
+            best_key = key
+            best = p
+    return best
 
 
 def platform_name(url: str) -> str | None:
@@ -1636,6 +2122,16 @@ def sanitize_name(value: str) -> str:
     return cleaned or "download"
 
 
+# yt-dlp: never use `best[acodec!=none]` as a fallback — it matches audio-only formats (m4a/opus).
+# Always require video via merge (`bestvideo*+bestaudio`, …) or a progressive file with both tracks.
+DEFAULT_VIDEO_FORMAT = (
+    "bestvideo*+bestaudio/"
+    "best[vcodec!=none][acodec!=none]/"
+    "bestvideo+bestaudio/"
+    "best[vcodec!=none]+bestaudio/"
+)
+
+
 def _youtube_extractor_args() -> dict:
     # Try multiple YouTube clients because some hosted IPs are blocked on web-only client flows.
     return {
@@ -1676,23 +2172,6 @@ def _is_youtube_recoverable_error(exc: Exception) -> bool:
         "handshake",
     )
     return any(token in lowered for token in tokens)
-
-
-def _is_probe_recoverable_error(exc: Exception) -> bool:
-    lowered = str(exc).lower()
-    if _is_youtube_recoverable_error(exc):
-        return True
-    return any(
-        token in lowered
-        for token in (
-            "failed to extract any player response",
-            "unable to extract initial player response",
-            "no video formats found",
-            "no formats found",
-            "sign in to confirm",
-            "this video is unavailable",
-        )
-    )
 
 
 def _normalize_youtube_single_url(url: str) -> str:
@@ -1784,12 +2263,14 @@ def build_options(
         "Accept-Language": "en-US,en;q=0.9",
     }
 
+    fmt = str(selector or DEFAULT_VIDEO_FORMAT)
+    # Prefer merged video+audio, then progressive combined, then explicit merge fallbacks.
     options = {
-        "format": selector or "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+        "format": fmt,
         "outtmpl": output_template,
         "noplaylist": not playlist_mode,
-        "merge_output_format": "mp4",
-        "postprocessors": [{"key": "FFmpegVideoRemuxer", "preferedformat": "mp4"}],
+        # Let yt-dlp/ffmpeg pick a safe merge container automatically (often mkv when needed).
+        # Forcing an MP4 remux can result in missing audio on sites that deliver Opus/Vorbis audio.
         "concurrent_fragment_downloads": 8,
         "retries": 30,
         "fragment_retries": 30,
@@ -1803,8 +2284,6 @@ def build_options(
         "continuedl": True,
         "overwrites": False,
         "quiet": False,
-        # Handle unavailable/volatile YouTube formats by allowing partially available formats
-        "allow_unplayable_formats": True,
         "skip_unavailable_fragments": True,
         "extractor_args": _youtube_extractor_args(),
         "geo_bypass": True,
@@ -1813,6 +2292,8 @@ def build_options(
         # Ignore errors for individual entries
         "ignore_no_formats_error": True,
     }
+    if (os.getenv("PULSEDROP_INSECURE_SSL") or "").strip().lower() in {"1", "true", "yes", "on"}:
+        options["nocheckcertificate"] = True
     if progress_hook:
         options["progress_hooks"] = [progress_hook]
 
@@ -1822,9 +2303,11 @@ def build_options(
         options["proxy"] = proxy_url
     if ffmpeg_location:
         options["ffmpeg_location"] = ffmpeg_location
+        # MKV muxes VP9/Opus + video reliably; MP4 remux often drops non-AAC audio → silent video.
+        options["merge_output_format"] = "mkv"
 
-    aria2_path = shutil.which("aria2c")
-    if aria2_path:
+    # aria2c often breaks YouTube DASH merges (video+audio); only use it for single-stream formats.
+    if _aria2c_path() and "+" not in fmt:
         options["external_downloader"] = "aria2c"
         options["external_downloader_args"] = [
             "-x16",
@@ -1848,7 +2331,7 @@ def _cleanup_path(path: Path) -> None:
 
 
 def _post_download_files(base_dir: Path) -> list[Path]:
-    valid_ext = {".mp4", ".mkv", ".webm", ".mov", ".m4a", ".mp3"}
+    valid_ext = {".mp4", ".mkv", ".webm", ".mov", ".m4a", ".mp3", ".opus", ".m4v"}
     files: list[Path] = []
     for path in base_dir.rglob("*"):
         if not path.is_file():
@@ -1859,6 +2342,240 @@ def _post_download_files(base_dir: Path) -> list[Path]:
             files.append(path)
     files.sort(key=lambda p: p.stat().st_mtime)
     return files
+
+
+_VIDEO_ARTIFACT_EXT = frozenset({".mp4", ".mkv", ".webm", ".mov", ".m4v", ".flv", ".avi"})
+_AUDIO_ARTIFACT_EXT = frozenset({".m4a", ".mp3", ".opus", ".ogg", ".aac", ".wav"})
+
+
+def _path_if_file(value: str | os.PathLike[str] | None) -> Path | None:
+    if value is None:
+        return None
+    try:
+        p = Path(value)
+        if p.is_file():
+            return p
+    except (OSError, TypeError, ValueError):
+        pass
+    return None
+
+
+def _primary_path_from_info(info: dict | None) -> Path | None:
+    if not isinstance(info, dict):
+        return None
+    for key in ("filepath", "_filename", "filename"):
+        cand = _path_if_file(info.get(key))
+        if cand:
+            return cand
+    for item in info.get("requested_downloads") or ():
+        if isinstance(item, dict):
+            for key in ("filepath", "filename"):
+                cand = _path_if_file(item.get(key))
+                if cand:
+                    return cand
+    return None
+
+
+def _pick_largest(paths: list[Path]) -> Path | None:
+    if not paths:
+        return None
+    return max(paths, key=lambda p: p.stat().st_size)
+
+
+def _merge_split_streams_if_needed(base_dir: Path, files: list[Path]) -> list[Path]:
+    """If yt-dlp leaves separate video/audio files, attempt a lossless ffmpeg mux."""
+    if not files:
+        return files
+
+    video_candidates = [p for p in files if p.suffix.lower() in _VIDEO_ARTIFACT_EXT]
+    audio_candidates = [p for p in files if p.suffix.lower() in _AUDIO_ARTIFACT_EXT]
+    if not video_candidates or not audio_candidates:
+        return files
+
+    ffmpeg_exe = resolve_ffmpeg_location()
+    if not ffmpeg_exe:
+        raise RuntimeError(
+            "Server ffmpeg is unavailable. Render must have a working ffmpeg binary to merge video+audio."
+        )
+
+    # No need to mux if at least one produced video already has an audio stream.
+    if any(_file_has_audio_stream(str(v)) is True for v in video_candidates):
+        return files
+
+    video_input = _pick_largest(video_candidates)
+    audio_input = _pick_largest(audio_candidates)
+    if not video_input or not audio_input:
+        return files
+
+    # Prefer MP4 output: keep video stream as-is and encode audio to AAC for broad compatibility.
+    merged_mp4_name = f"{video_input.stem}.merged.mp4"
+    merged_mp4_path = base_dir / sanitize_name(merged_mp4_name)
+    try:
+        mp4_cmd = [
+            ffmpeg_exe,
+            "-y",
+            "-i",
+            str(video_input),
+            "-i",
+            str(audio_input),
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-c:v",
+            "copy",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-shortest",
+            "-movflags",
+            "+faststart",
+            str(merged_mp4_path),
+        ]
+        proc = subprocess.run(mp4_cmd, capture_output=True, text=True, timeout=240)
+        if proc.returncode == 0 and merged_mp4_path.is_file() and merged_mp4_path.stat().st_size > 0:
+            LOGGER.info(
+                "manual_mux_mp4_success merged=%s video=%s audio=%s",
+                merged_mp4_path.name,
+                video_input.name,
+                audio_input.name,
+            )
+            return _post_download_files(base_dir)
+        LOGGER.warning(
+            "manual_mux_mp4_failed code=%s stderr=%s",
+            proc.returncode,
+            (proc.stderr or "")[-400:],
+        )
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        LOGGER.warning("manual_mux_mp4_exception error=%s", str(exc))
+
+    # Fallback: produce MKV with stream copy if MP4 encode path fails.
+    merged_mkv_name = f"{video_input.stem}.merged.mkv"
+    merged_mkv_path = base_dir / sanitize_name(merged_mkv_name)
+    try:
+        mkv_cmd = [
+            ffmpeg_exe,
+            "-y",
+            "-i",
+            str(video_input),
+            "-i",
+            str(audio_input),
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-c",
+            "copy",
+            "-shortest",
+            str(merged_mkv_path),
+        ]
+        proc = subprocess.run(mkv_cmd, capture_output=True, text=True, timeout=180)
+        if proc.returncode == 0 and merged_mkv_path.is_file() and merged_mkv_path.stat().st_size > 0:
+            LOGGER.info(
+                "manual_mux_mkv_success merged=%s video=%s audio=%s",
+                merged_mkv_path.name,
+                video_input.name,
+                audio_input.name,
+            )
+            return _post_download_files(base_dir)
+        LOGGER.warning(
+            "manual_mux_mkv_failed code=%s stderr=%s",
+            proc.returncode,
+            (proc.stderr or "")[-400:],
+        )
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        LOGGER.warning("manual_mux_mkv_exception error=%s", str(exc))
+    raise RuntimeError(
+        "Server failed to merge video+audio streams. Verify ffmpeg installation on Render and redeploy."
+    )
+
+
+def _prefer_mp4_output(file_path: Path, base_dir: Path) -> Path:
+    """Convert final file to MP4 when possible while preserving audio."""
+    if file_path.suffix.lower() == ".mp4":
+        return file_path
+    ffmpeg_exe = resolve_ffmpeg_location()
+    if not ffmpeg_exe:
+        return file_path
+    if _file_has_audio_stream(str(file_path)) is False:
+        return file_path
+
+    out_name = f"{file_path.stem}.mp4"
+    out_path = base_dir / sanitize_name(out_name)
+    try:
+        cmd = [
+            ffmpeg_exe,
+            "-y",
+            "-i",
+            str(file_path),
+            "-map",
+            "0:v:0?",
+            "-map",
+            "0:a:0?",
+            "-c:v",
+            "copy",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-movflags",
+            "+faststart",
+            str(out_path),
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        if proc.returncode == 0 and out_path.is_file() and out_path.stat().st_size > 0:
+            if _file_has_audio_stream(str(out_path)) is True:
+                LOGGER.info("final_mp4_conversion_success src=%s out=%s", file_path.name, out_path.name)
+                return out_path
+            LOGGER.warning("final_mp4_conversion_no_audio out=%s", out_path.name)
+        else:
+            LOGGER.warning("final_mp4_conversion_failed code=%s stderr=%s", proc.returncode, (proc.stderr or "")[-400:])
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        LOGGER.warning("final_mp4_conversion_exception error=%s", str(exc))
+    return file_path
+
+
+def _resolve_output_video_file(info: dict | None, files: list[Path]) -> Path:
+    """Prefer yt-dlp's merged filepath; pick a video container that actually contains audio when possible."""
+    if not files:
+        raise RuntimeError("No downloadable output file was produced.")
+    video_candidates = [p for p in files if p.suffix.lower() in _VIDEO_ARTIFACT_EXT]
+    audio_only = [p for p in files if p.suffix.lower() in _AUDIO_ARTIFACT_EXT]
+
+    primary = _primary_path_from_info(info)
+    if primary and primary.is_file():
+        suf = primary.suffix.lower()
+        if suf in _VIDEO_ARTIFACT_EXT:
+            ha = _file_has_audio_stream(str(primary))
+            if ha is True:
+                return primary
+            if ha is False and video_candidates:
+                alt = _best_video_with_audio_preference([p for p in video_candidates if p.resolve() != primary.resolve()])
+                if alt:
+                    LOGGER.warning(
+                        "primary_video_no_audio picked_alternate primary=%s alternate=%s",
+                        primary.name,
+                        alt.name,
+                    )
+                    return alt
+            if ha is None:
+                return primary
+        if suf in _AUDIO_ARTIFACT_EXT and video_candidates:
+            chosen = _best_video_with_audio_preference(video_candidates) or _pick_largest(video_candidates)
+            if chosen:
+                return chosen
+
+    chosen = _best_video_with_audio_preference(video_candidates) or _pick_largest(video_candidates)
+    if chosen:
+        if _file_has_audio_stream(str(chosen)) is False:
+            LOGGER.warning("delivered_video_may_lack_audio file=%s", chosen.name)
+        return chosen
+
+    chosen = _pick_largest(audio_only)
+    if chosen:
+        return chosen
+    return files[-1]
 
 
 def _size_for_format(fmt: dict, duration: int | float | None) -> int | None:
@@ -2014,6 +2731,13 @@ def _build_fallback_quality_rows(formats: list, duration: int | float | None, ma
 def _friendly_extract_error(exc: Exception) -> str:
     msg = str(exc) or "Unknown download error"
     lowered = msg.lower()
+    if "certificate_verify_failed" in lowered or "certificateverifyerror" in lowered:
+        return (
+            "TLS certificate verification failed on this host (missing/incorrect CA certificates). "
+            "Fix: install/update CA certs on the server (Linux: install/update 'ca-certificates'), "
+            "or on macOS run the bundled certificates installer for your Python. "
+            "Temporary workaround: set env PULSEDROP_INSECURE_SSL=1 to bypass verification (not recommended)."
+        )
     if "no video formats found" in lowered or "no formats found" in lowered:
         return (
             "YouTube did not expose normal video formats for this request path. "
@@ -2039,6 +2763,18 @@ def _friendly_extract_error(exc: Exception) -> str:
     return msg
 
 
+def _friendly_job_error(exc: Exception) -> str:
+    if isinstance(exc, (ValueError, APIError)):
+        return str(exc) or "Invalid request"
+    if isinstance(exc, (DownloadError, ExtractorError)):
+        return _friendly_extract_error(exc)
+    msg = str(exc) or "Download failed"
+    lowered = msg.lower()
+    if "ffmpeg" in lowered and ("not found" in lowered or "no such file" in lowered):
+        return "FFmpeg is required to merge video+audio. Install ffmpeg on the host or ensure it is available on PATH."
+    return _friendly_extract_error(exc)
+
+
 def _is_format_unavailable_error(exc: Exception) -> bool:
     lowered = str(exc).lower()
     return any(
@@ -2059,9 +2795,12 @@ def _fallback_selector_from_label(label: str | None = None) -> str:
     if match:
         h = int(match.group(1))
         return (
-            f"bestvideo*[height<={h}]+bestaudio/best[height<={h}]/bestvideo*+bestaudio/best"
+            f"bestvideo*[height<={h}]+bestaudio/"
+            f"best[vcodec!=none][acodec!=none][height<={h}]/"
+            f"bestvideo*+bestaudio/"
+            f"best[vcodec!=none]+bestaudio/"
         )
-    return "bestvideo*+bestaudio/best/best"
+    return DEFAULT_VIDEO_FORMAT
 
 
 def _selector_chain(primary_selector: str | None, label: str | None = None) -> list[str]:
@@ -2069,11 +2808,8 @@ def _selector_chain(primary_selector: str | None, label: str | None = None) -> l
     for candidate in [
         (primary_selector or "").strip(),
         _fallback_selector_from_label(label),
-        "bestvideo*+bestaudio/best",
-        "best/bestvideo+bestaudio",
-        "bestvideo+bestaudio/best",  # Explicit video+audio fallback
-        "bestaudio/best",  # Some YouTube paths expose only audio formats.
-        "worst",  # Absolute fallback: anything is better than nothing
+        DEFAULT_VIDEO_FORMAT,
+        "bestvideo+bestaudio/best[vcodec!=none]+bestaudio/bestvideo*+bestaudio",
     ]:
         if candidate and candidate not in chain:
             chain.append(candidate)
@@ -2095,6 +2831,7 @@ def _download_with_selector_chain(
     profiles = _youtube_extractor_profiles() if is_youtube else [None]
     last_exc: Exception | None = None
     for idx, selector in enumerate(selectors):
+        ensure_job_not_cancelled(job_id)
         base_options = build_options(
             output_template,
             cookies_file,
@@ -2105,6 +2842,7 @@ def _download_with_selector_chain(
         )
         selector_exc: Exception | None = None
         for profile_idx, profile in enumerate(profiles):
+            ensure_job_not_cancelled(job_id)
             try:
                 options = dict(base_options)
                 if profile is not None:
@@ -2145,6 +2883,7 @@ def _download_with_selector_chain(
 
     # Final nuclear fallback for YouTube: bypass format validation when all selectors fail
     if is_youtube and last_exc and _is_format_unavailable_error(last_exc):
+        ensure_job_not_cancelled(job_id)
         try:
             update_job(
                 job_id,
@@ -2159,7 +2898,7 @@ def _download_with_selector_chain(
                 cookies_file,
                 proxy_url,
                 playlist_mode=playlist_mode,
-                selector="best",
+                selector=DEFAULT_VIDEO_FORMAT,
                 progress_hook=progress_hook,
             )
             nuclear_options["ignore_no_formats_error"] = True
@@ -2231,6 +2970,8 @@ def extract_quality_options(url: str, cookies_file: str | None = None, proxy_url
         "extractor_args": _youtube_extractor_args(),
         "geo_bypass": True,
     }
+    if (os.getenv("PULSEDROP_INSECURE_SSL") or "").strip().lower() in {"1", "true", "yes", "on"}:
+        info_opts["nocheckcertificate"] = True
     if cookies_file:
         info_opts["cookiefile"] = cookies_file
     if proxy_url:
@@ -2249,7 +2990,7 @@ def extract_quality_options(url: str, cookies_file: str | None = None, proxy_url
                 {
                     "label": "Best Available (auto-retry)",
                     "format_id": None,
-                    "selector": "bestvideo*+bestaudio/best",
+                    "selector": DEFAULT_VIDEO_FORMAT,
                 }
             ],
         }
@@ -2269,7 +3010,7 @@ def extract_quality_options(url: str, cookies_file: str | None = None, proxy_url
             {
                 "label": "Best Available (auto)",
                 "format_id": None,
-                "selector": "bestvideo*+bestaudio/best",
+                "selector": DEFAULT_VIDEO_FORMAT,
             }
         ]
 
@@ -2304,6 +3045,8 @@ def extract_direct_quality_options(url: str, cookies_file: str | None = None, pr
         "extractor_args": _youtube_extractor_args(),
         "geo_bypass": True,
     }
+    if (os.getenv("PULSEDROP_INSECURE_SSL") or "").strip().lower() in {"1", "true", "yes", "on"}:
+        info_opts["nocheckcertificate"] = True
     if cookies_file:
         info_opts["cookiefile"] = cookies_file
     if proxy_url:
@@ -2320,7 +3063,7 @@ def extract_direct_quality_options(url: str, cookies_file: str | None = None, pr
             "qualities": [
                 {
                     "label": "Best available (auto)",
-                    "selector": "bestvideo*+bestaudio/best",
+                    "selector": DEFAULT_VIDEO_FORMAT,
                     "size_bytes": None,
                     "size_text": "Unknown",
                 }
@@ -2340,7 +3083,7 @@ def extract_direct_quality_options(url: str, cookies_file: str | None = None, pr
         qualities = [
             {
                 "label": "Best available (auto)",
-                "selector": "bestvideo*+bestaudio/best",
+                "selector": DEFAULT_VIDEO_FORMAT,
                 "size_bytes": None,
                 "size_text": "Unknown",
             }
@@ -2380,6 +3123,8 @@ def extract_playlist_quality_options(url: str, cookies_file: str | None = None, 
         "extractor_args": _youtube_extractor_args(),
         "geo_bypass": True,
     }
+    if (os.getenv("PULSEDROP_INSECURE_SSL") or "").strip().lower() in {"1", "true", "yes", "on"}:
+        info_opts["nocheckcertificate"] = True
     if cookies_file:
         info_opts["cookiefile"] = cookies_file
     if proxy_url:
@@ -2399,7 +3144,7 @@ def extract_playlist_quality_options(url: str, cookies_file: str | None = None, 
                 {
                     "label": "Best Available (auto-retry)",
                     "format_id": None,
-                    "selector": "bestvideo*+bestaudio/best",
+                    "selector": DEFAULT_VIDEO_FORMAT,
                 }
             ],
         }
@@ -2427,7 +3172,7 @@ def extract_playlist_quality_options(url: str, cookies_file: str | None = None, 
                 {
                     "label": "Best Available (auto)",
                     "format_id": None,
-                    "selector": "bestvideo*+bestaudio/best",
+                    "selector": DEFAULT_VIDEO_FORMAT,
                 }
             ],
         }
@@ -2446,7 +3191,7 @@ def extract_playlist_quality_options(url: str, cookies_file: str | None = None, 
             {
                 "label": "Best Available (auto)",
                 "format_id": None,
-                "selector": "bestvideo*+bestaudio/best",
+                "selector": DEFAULT_VIDEO_FORMAT,
             }
         ]
     for row in qualities:
@@ -2472,6 +3217,7 @@ def run_single_job(
     cookies_file: str | None,
     proxy_url: str | None,
 ) -> None:
+    temp_dir: Path | None = None
     try:
         ensure_job_not_cancelled(job_id)
         normalized, platform = ensure_valid_url(url)
@@ -2522,11 +3268,10 @@ def run_single_job(
         )
 
         files = _post_download_files(temp_dir)
+        files = _merge_split_streams_if_needed(temp_dir, files)
         ensure_job_not_cancelled(job_id)
-        if not files:
-            raise RuntimeError("No downloadable output file was produced.")
-
-        final_file = files[-1]
+        final_file = _resolve_output_video_file(info, files)
+        final_file = _prefer_mp4_output(final_file, temp_dir)
         video_title = _extract_title(info, fallback=label)
         safe_label = sanitize_name(video_title)
         ext = final_file.suffix or ".mp4"
@@ -2545,8 +3290,13 @@ def run_single_job(
     except Exception as exc:
         if is_job_cancelled(job_id):
             update_job(job_id, status="cancelled", error="Download cancelled by user", detail="Cancelled")
+            if temp_dir:
+                _cleanup_path(temp_dir)
         else:
-            update_job(job_id, status="failed", error=str(exc), detail="Failed")
+            LOGGER.exception("single_job_failed request_id=%s job_id=%s", _request_id(), job_id)
+            update_job(job_id, status="failed", error=_friendly_job_error(exc), detail="Failed")
+            if temp_dir:
+                _cleanup_path(temp_dir)
 
 
 def run_playlist_job(
@@ -2557,6 +3307,7 @@ def run_playlist_job(
     cookies_file: str | None,
     proxy_url: str | None,
 ) -> None:
+    temp_dir: Path | None = None
     try:
         ensure_job_not_cancelled(job_id)
         normalized, _ = ensure_valid_url(url)
@@ -2632,8 +3383,13 @@ def run_playlist_job(
     except Exception as exc:
         if is_job_cancelled(job_id):
             update_job(job_id, status="cancelled", error="Download cancelled by user", detail="Cancelled")
+            if temp_dir:
+                _cleanup_path(temp_dir)
         else:
-            update_job(job_id, status="failed", error=str(exc), detail="Failed")
+            LOGGER.exception("playlist_job_failed request_id=%s job_id=%s", _request_id(), job_id)
+            update_job(job_id, status="failed", error=_friendly_job_error(exc), detail="Failed")
+            if temp_dir:
+                _cleanup_path(temp_dir)
 
 
 def run_direct_job(
@@ -2644,11 +3400,12 @@ def run_direct_job(
     cookies_file: str | None,
     proxy_url: str | None,
 ) -> None:
+    temp_dir: Path | None = None
     try:
         ensure_job_not_cancelled(job_id)
         normalized = ensure_http_url(url)
         cookies_file = _resolve_cookie_file(cookies_file)
-        chosen_selector = selector or "bestvideo*+bestaudio/best"
+        chosen_selector = selector or DEFAULT_VIDEO_FORMAT
         temp_dir = Path(tempfile.mkdtemp(prefix="pulse_direct_"))
         update_job(job_id, temp_dir=str(temp_dir), status="downloading", detail="Starting direct link download")
 
@@ -2710,7 +3467,7 @@ def run_direct_job(
                     eta_text="--",
                     retry_count=1,
                 )
-                compatibility_selector = selectors[-1] if selectors else "bestvideo*+bestaudio/best"
+                compatibility_selector = selectors[-1] if selectors else DEFAULT_VIDEO_FORMAT
                 fallback = build_options(
                     output_template,
                     cookies_file,
@@ -2730,11 +3487,10 @@ def run_direct_job(
                 raise
 
         files = _post_download_files(temp_dir)
+        files = _merge_split_streams_if_needed(temp_dir, files)
         ensure_job_not_cancelled(job_id)
-        if not files:
-            raise RuntimeError("No downloadable output file was produced.")
-
-        final_file = files[-1]
+        final_file = _resolve_output_video_file(info, files)
+        final_file = _prefer_mp4_output(final_file, temp_dir)
         video_title = _extract_title(info, fallback=label)
         safe_label = sanitize_name(video_title)
         ext = final_file.suffix or ".mp4"
@@ -2753,8 +3509,13 @@ def run_direct_job(
     except Exception as exc:
         if is_job_cancelled(job_id):
             update_job(job_id, status="cancelled", error="Download cancelled by user", detail="Cancelled")
+            if temp_dir:
+                _cleanup_path(temp_dir)
         else:
-            update_job(job_id, status="failed", error=str(exc), detail="Failed")
+            LOGGER.exception("direct_job_failed request_id=%s job_id=%s", _request_id(), job_id)
+            update_job(job_id, status="failed", error=_friendly_job_error(exc), detail="Failed")
+            if temp_dir:
+                _cleanup_path(temp_dir)
 
 
 def process_download_job(
@@ -2784,6 +3545,7 @@ def index() -> str:
 @APP.route("/health", methods=["GET"])
 def health() -> Response:
     ffmpeg_ok = resolve_ffmpeg_location() is not None
+    ffprobe_ok = _ffprobe_exe() is not None
     js_runtime = detect_js_runtime()
     cookies_env = _cookie_env_health()
     proxy_configured = _resolve_proxy_url(None) is not None
@@ -2799,7 +3561,7 @@ def health() -> Response:
     redis_error = ""
     queue_depth = 0
     try:
-        redis_conn = get_job_queue()
+        redis_conn = get_redis_connection()
         if redis_conn is not None:
             queue_depth = int(redis_conn.llen(REDIS_QUEUE_NAME))
             redis_ok = True
@@ -2811,13 +3573,18 @@ def health() -> Response:
         {
             "request_id": _request_id(),
             "status": "ok" if db_ok else "degraded",
-            "yt_dlp": {"version": _yt_dlp_version()},
+            "yt_dlp": {
+                "version": _yt_dlp_version(),
+                "optional_python": _optional_python_extras(),
+                "hint": "Keep yt-dlp updated (pip install -U yt-dlp). Optional packages are listed in requirements.txt.",
+            },
             "ffmpeg": {"available": ffmpeg_ok},
+            "ffprobe": {"available": ffprobe_ok},
             "js_runtime": {"available": bool(js_runtime), "name": js_runtime or "none"},
             "cookies_env": cookies_env,
             "sqlite": {"available": db_ok, "error": db_error},
             "redis": {"available": redis_ok, "error": redis_error, "queue": REDIS_QUEUE_NAME, "pending_jobs": queue_depth},
-            "proxy": {"configured": proxy_configured, "note": "Set PULSEDROP_PROXY env var or pass 'proxy' in request body"},
+            "proxy": {"configured": proxy_configured, "note": "Set PULSEDROP_PROXY on the server if needed."},
         }
     )
 
