@@ -1252,7 +1252,9 @@ HTML_TEMPLATE = """
     </main>
 
     <footer class="app-footer">
-      For personal / permitted content only. Ensure you comply with site terms and copyright law.
+      For personal / permitted content only. Vuleo Ulta palta download korben na, ami kintu sob dekhtesi
+      <br>
+      Developer: Rakib ([@rakib-007](https://github.com/rakib-007))
     </footer>
   </div>
 
