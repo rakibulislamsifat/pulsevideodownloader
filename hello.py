@@ -1415,6 +1415,7 @@ HTML_TEMPLATE = """
           <div id="playlist-progress" class="progress-wrap hidden">
             <div class="meta" id="playlist-progress-text">Preparing…</div>
             <div class="progress-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div id="playlist-progress-fill" class="progress-fill"></div></div>
+            <button type="button" id="playlist-cancel-btn" class="btn btn-danger">Cancel download</button>
           </div>
           <p class="section-note">Videos are fetched in order and delivered as one <strong>ZIP</strong> download.</p>
         </section>
@@ -1615,13 +1616,14 @@ HTML_TEMPLATE = """
         body: JSON.stringify(payload),
       });
       const data = await resp.json();
-            if (!resp.ok) {
-                const req = data.request_id ? ` [request ${data.request_id}]` : '';
-                throw new Error((data.error || 'Unable to start download') + req);
-            }
+      if (!resp.ok) {
+        const req = data.request_id ? ` [request ${data.request_id}]` : '';
+        throw new Error((data.error || 'Unable to start download') + req);
+      }
       rememberClientTokenFromResponse(data);
       setActiveJob(mode, data.job_id);
       pollJob(data.job_id, mode);
+      return data.job_id;
     }
 
     async function pollJob(jobId, mode, opts = {}) {
@@ -1674,7 +1676,6 @@ HTML_TEMPLATE = """
                 triggerNativeDownload(jobId);
                 markDownloadedJob(jobId);
               }
-              
               // Process next in queue after 2 seconds
               currentDownloadJobId = null;
               setTimeout(() => {
@@ -1687,6 +1688,16 @@ HTML_TEMPLATE = """
                   directProgress.classList.add('hidden');
                 }
               }, 2000);
+            } else if (mode === 'playlist') {
+              currentPlaylistJobId = null;
+              if (restored || alreadyDownloaded) {
+                renderManualDownload(text, jobId);
+              } else {
+                text.textContent = 'Completed. Starting browser download...';
+                triggerNativeDownload(jobId);
+                markDownloadedJob(jobId);
+              }
+              setTimeout(() => playlistProgress.classList.add('hidden'), 4000);
             } else {
               if (restored || alreadyDownloaded) {
                 renderManualDownload(text, jobId);
@@ -1702,7 +1713,7 @@ HTML_TEMPLATE = """
             delete activePollers[mode];
             clearActiveJob(mode, jobId);
             const message = state.status === 'cancelled' ? 'Cancelled' : 'Failed';
-            text.textContent = `${message}: ${state.error}`;
+            text.textContent = `${message}: ${state.error || 'Unknown error'}`;
             if (mode === 'direct') {
               currentDownloadJobId = null;
               // Try next in queue after 2 seconds
@@ -1715,6 +1726,9 @@ HTML_TEMPLATE = """
                   directProgress.classList.add('hidden');
                 }
               }, 2000);
+            } else if (mode === 'playlist') {
+              currentPlaylistJobId = null;
+              setTimeout(() => playlistProgress.classList.add('hidden'), 3000);
             }
           }
         } catch (err) {
@@ -1757,12 +1771,17 @@ HTML_TEMPLATE = """
         btn.onclick = async () => {
           singleProgressFill.style.width = '0%';
           singleProgressText.textContent = 'Starting...';
-          await startDownloadJob({
-            mode: 'single',
-            url,
-            selector: row.selector,
-            label: row.label,
-          }, 'single');
+          singleProgress.classList.remove('hidden');
+          try {
+            await startDownloadJob({
+              mode: 'single',
+              url,
+              selector: row.selector,
+              label: row.label,
+            }, 'single');
+          } catch (err) {
+            singleProgressText.textContent = 'Failed to start: ' + (err.message || 'Unknown error');
+          }
         };
 
         action.appendChild(btn);
@@ -1801,12 +1820,18 @@ HTML_TEMPLATE = """
                 btn.onclick = async () => {
                     playlistProgressFill.style.width = '0%';
                     playlistProgressText.textContent = 'Starting...';
-                    await startDownloadJob({
-                        mode: 'playlist',
-                        url,
-                        selector: row.selector,
-                        label: row.label,
-                    }, 'playlist');
+                    playlistProgress.classList.remove('hidden');
+                    try {
+                        currentPlaylistJobId = await startDownloadJob({
+                            mode: 'playlist',
+                            url,
+                            selector: row.selector,
+                            label: row.label,
+                        }, 'playlist');
+                    } catch (err) {
+                        playlistProgressText.textContent = 'Failed to start: ' + (err.message || 'Unknown error');
+                        currentPlaylistJobId = null;
+                    }
                 };
 
                 action.appendChild(btn);
@@ -1957,6 +1982,7 @@ HTML_TEMPLATE = """
     // ===== DIRECT LINK QUEUE MANAGEMENT =====
     const QUEUE_STORAGE_KEY = 'directDownloadQueue';
     let currentDownloadJobId = null;
+    let currentPlaylistJobId = null;
     
     function getDirectQueue() {
       const stored = localStorage.getItem(QUEUE_STORAGE_KEY);
@@ -2087,12 +2113,38 @@ HTML_TEMPLATE = """
       }
     });
 
+    document.getElementById('playlist-cancel-btn').addEventListener('click', async () => {
+      if (currentPlaylistJobId) {
+        try {
+          await fetch('/cancel-download', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-Pulse-Client': getPulseClientId() },
+            body: JSON.stringify({ job_id: currentPlaylistJobId })
+          });
+          const cancelled = currentPlaylistJobId;
+          currentPlaylistJobId = null;
+          clearActiveJob('playlist', cancelled);
+          if (activePollers['playlist']) {
+            clearInterval(activePollers['playlist']);
+            delete activePollers['playlist'];
+          }
+          playlistProgressText.textContent = 'Cancelled.';
+          setTimeout(() => playlistProgress.classList.add('hidden'), 2000);
+          playlistInfo.textContent = 'Download cancelled.';
+        } catch (err) {
+          playlistInfo.textContent = 'Error cancelling download.';
+        }
+      }
+    });
+
     async function restoreActiveJobs() {
       const localJobs = getActiveJobs();
       for (const [mode, jobId] of Object.entries(localJobs)) {
         if (!jobId) continue;
         if (mode === 'direct') {
           currentDownloadJobId = jobId;
+        } else if (mode === 'playlist') {
+          currentPlaylistJobId = jobId;
         }
         pollJob(jobId, mode, { restored: true });
       }
@@ -2112,6 +2164,8 @@ HTML_TEMPLATE = """
           }
           if (job.mode === 'direct') {
             currentDownloadJobId = job.job_id;
+          } else if (job.mode === 'playlist') {
+            currentPlaylistJobId = job.job_id;
           }
           pollJob(job.job_id, job.mode, { restored: true });
         }
@@ -2656,6 +2710,29 @@ def _is_generic_recoverable_error(exc: Exception) -> bool:
         "timeout",
     )
     return any(token in lowered for token in tokens)
+
+
+def _resolve_short_url(url: str) -> str:
+    """Follow redirects for short URLs (vt.tiktok.com, t.co, etc.) before extraction."""
+    host = (urlparse(url).netloc or "").lower().lstrip("www.")
+    needs_resolve = any(h in host for h in ("vt.tiktok.com", "t.co", "bit.ly", "tinyurl.com", "ow.ly", "rb.gy"))
+    if not needs_resolve:
+        return url
+    try:
+        req = Request(
+            url,
+            headers={"User-Agent": _UA_MOBILE, "Accept": "*/*"},
+            method="HEAD",
+        )
+        req.set_unredirected_header("User-Agent", _UA_MOBILE)
+        with urlopen(req, timeout=8) as resp:
+            final = resp.url
+            if final and final.startswith("http"):
+                LOGGER.info("short_url_resolved %s -> %s", url, final)
+                return final
+    except Exception as exc:
+        LOGGER.debug("short_url_resolve_failed url=%s error=%s", url, str(exc))
+    return url
 
 
 def _normalize_youtube_single_url(url: str) -> str:
@@ -3326,8 +3403,25 @@ def _build_fallback_quality_rows(formats: list, duration: int | float | None, ma
     ]
 
 
+_ANSI_ESC_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]|\x1b\[[0-9;]*m|\x1b\[m")
+
+
+def _strip_ansi(text: str) -> str:
+    """Remove ANSI terminal escape sequences from error strings before showing to users."""
+    return _ANSI_ESC_RE.sub("", text).strip()
+
+
+def _clean_error_msg(exc: Exception) -> str:
+    """Return a clean, ANSI-free single-line string from any exception."""
+    raw = str(exc) or "Unknown error"
+    cleaned = _strip_ansi(raw)
+    # Collapse whitespace left by removed codes
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
+    return cleaned or "Unknown error"
+
+
 def _friendly_extract_error(exc: Exception) -> str:
-    msg = str(exc) or "Unknown download error"
+    msg = _clean_error_msg(exc)
     lowered = msg.lower()
     if "certificate_verify_failed" in lowered or "certificateverifyerror" in lowered:
         return (
@@ -3368,6 +3462,17 @@ def _friendly_extract_error(exc: Exception) -> str:
         return "This URL type was not recognized by any extractor. Try the Direct Link tab for generic HTTP video/m3u8 links."
     if "sign in" in lowered or "login" in lowered:
         return "This video requires sign-in. Add cookies.txt from your browser and try again."
+    # TikTok-specific: "status code 0" means TikTok returned an empty/blocked response
+    if "status code 0" in lowered or ("tiktok" in lowered and "not available" in lowered):
+        return (
+            "TikTok blocked this request (status 0 — empty response). "
+            "This usually means the server IP is geo-blocked by TikTok, or the video was deleted/made private. "
+            "Try again in a moment, or set PULSEDROP_PROXY to a residential proxy."
+        )
+    if "video not available" in lowered or "content not available" in lowered:
+        return "This video is not available (deleted, private, or region-restricted). Check the URL and try again."
+    if "this video is no longer available" in lowered:
+        return "This video has been removed or is no longer available on this platform."
     return msg
 
 
@@ -3621,6 +3726,13 @@ def _make_base_probe_opts(
     elif platform == "TikTok":
         mobile_h = _make_probe_headers(mobile=True)
         opts["http_headers"] = mobile_h
+        # TikTok needs specific extractor args to bypass region/device checks
+        opts["extractor_args"] = {
+            "tiktok": {
+                "api_hostname": ["api22-normal-c-useast2a.tiktokv.com"],
+                "app_version": ["35.1.3"],
+            }
+        }
     elif platform == "Instagram":
         opts["http_headers"] = dict(headers, **{"Referer": "https://www.instagram.com/"})
     elif platform == "Bilibili":
@@ -3633,6 +3745,8 @@ def _make_base_probe_opts(
 
 
 def extract_quality_options(url: str, cookies_file: str | None = None, proxy_url: str | None = None) -> dict:
+    # Resolve short-links (vt.tiktok.com, t.co …) before platform detection
+    url = _resolve_short_url(url)
     normalized, platform = ensure_valid_url(url)
     if platform == "YouTube":
         normalized = _normalize_youtube_single_url(normalized)
@@ -3922,6 +4036,7 @@ def run_single_job(
     temp_dir: Path | None = None
     try:
         ensure_job_not_cancelled(job_id)
+        url = _resolve_short_url(url)
         normalized, platform = ensure_valid_url(url)
         if platform == "YouTube":
             normalized = _normalize_youtube_single_url(normalized)
