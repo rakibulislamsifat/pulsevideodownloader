@@ -746,6 +746,58 @@ HTML_TEMPLATE = """
       max-width: 48rem;
     }
 
+    .sites-row {
+      margin-top: 14px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
+    .sites-label {
+      font-size: 0.6875rem;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--text-muted);
+      flex-shrink: 0;
+    }
+    .site-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 0.6875rem;
+      font-weight: 600;
+      background: rgba(255,255,255,0.04);
+      border: 1px solid var(--border);
+      color: var(--text-muted);
+      white-space: nowrap;
+    }
+    .site-chip-dot {
+      width: 6px; height: 6px;
+      border-radius: 50%;
+      background: var(--accent);
+      flex-shrink: 0;
+    }
+    .site-chip-more {
+      background: rgba(59,130,246,0.1);
+      border-color: rgba(59,130,246,0.25);
+      color: #93c5fd;
+    }
+
+    @media (max-width: 768px) {
+      .sites-row {
+        flex-wrap: nowrap;
+        overflow-x: auto;
+        -webkit-overflow-scrolling: touch;
+        scrollbar-width: none;
+        padding-bottom: 2px;
+      }
+      .sites-row::-webkit-scrollbar { display: none; }
+      .site-chip { flex: 0 0 auto; }
+    }
+
     .tabs {
       display: flex;
       gap: 4px;
@@ -1260,12 +1312,35 @@ HTML_TEMPLATE = """
       <p class="product-kicker">Self-hosted media</p>
       <h1 class="product-title">PulseDrop</h1>
       <p class="product-subtitle">Fetch qualities, then download in your browser — single videos, playlists (ZIP), or direct links with a queue.</p>
+      <div class="sites-row" aria-label="Supported platforms">
+        <span class="sites-label">Works with</span>
+        <span class="site-chip"><span class="site-chip-dot"></span>YouTube</span>
+        <span class="site-chip"><span class="site-chip-dot"></span>Facebook</span>
+        <span class="site-chip"><span class="site-chip-dot"></span>Instagram</span>
+        <span class="site-chip"><span class="site-chip-dot"></span>TikTok</span>
+        <span class="site-chip"><span class="site-chip-dot"></span>Twitter / X</span>
+        <span class="site-chip"><span class="site-chip-dot"></span>Reddit</span>
+        <span class="site-chip"><span class="site-chip-dot"></span>Vimeo</span>
+        <span class="site-chip"><span class="site-chip-dot"></span>Dailymotion</span>
+        <span class="site-chip"><span class="site-chip-dot"></span>Twitch</span>
+        <span class="site-chip"><span class="site-chip-dot"></span>Bilibili</span>
+        <span class="site-chip"><span class="site-chip-dot"></span>Rumble</span>
+        <span class="site-chip"><span class="site-chip-dot"></span>Odysee</span>
+        <span class="site-chip"><span class="site-chip-dot"></span>Streamable</span>
+        <span class="site-chip"><span class="site-chip-dot"></span>Kick</span>
+        <span class="site-chip"><span class="site-chip-dot"></span>Threads</span>
+        <span class="site-chip"><span class="site-chip-dot"></span>LinkedIn</span>
+        <span class="site-chip"><span class="site-chip-dot"></span>Pinterest</span>
+        <span class="site-chip"><span class="site-chip-dot"></span>VK</span>
+        <span class="site-chip"><span class="site-chip-dot"></span>Tumblr</span>
+        <span class="site-chip site-chip-more">1000+ more</span>
+      </div>
     </header>
 
     <nav class="tabs" role="tablist" aria-label="Download mode">
       <button type="button" class="tab" role="tab" id="tab-direct" aria-selected="true" aria-controls="tab-panel-direct">Direct link</button>
-      <button type="button" class="tab" role="tab" id="tab-single" aria-selected="false" aria-controls="tab-panel-single">Single video</button>
-      <button type="button" class="tab" role="tab" id="tab-playlist" aria-selected="false" aria-controls="tab-panel-playlist">Playlist</button>
+      <button type="button" class="tab" role="tab" id="tab-single" aria-selected="false" aria-controls="tab-panel-single">Social Media</button>
+      <button type="button" class="tab" role="tab" id="tab-playlist" aria-selected="false" aria-controls="tab-panel-playlist">YT Playlist</button>
     </nav>
 
     <main id="main-content">
@@ -1275,7 +1350,7 @@ HTML_TEMPLATE = """
           <form id="quality-form" class="grid" novalidate>
             <div class="field">
               <label class="field-label" for="video-url">Link</label>
-              <input id="video-url" class="input" type="url" inputmode="url" autocomplete="url" placeholder="https://… (YouTube, Facebook, Instagram, TikTok)" required>
+              <input id="video-url" class="input" type="url" inputmode="url" autocomplete="url" placeholder="https://… (YouTube, TikTok, Twitter, Reddit, Vimeo, …)" required>
             </div>
             <div class="row">
               <button class="btn btn-primary" type="submit">Load qualities</button>
@@ -1303,7 +1378,7 @@ HTML_TEMPLATE = """
           <form id="playlist-form" class="grid" novalidate>
             <div class="field">
               <label class="field-label" for="playlist-url">Link</label>
-              <input id="playlist-url" class="input" type="url" inputmode="url" placeholder="https://… (playlist)" required>
+              <input id="playlist-url" class="input" type="url" inputmode="url" placeholder="https://… (YouTube playlist, Twitch, Bilibili, …)" required>
             </div>
             <div class="row">
               <button class="btn btn-primary" type="submit">Load playlist qualities</button>
@@ -1333,7 +1408,7 @@ HTML_TEMPLATE = """
             <div class="field">
               <label class="field-label" for="direct-url">Page or file URL</label>
               <div class="stack-row">
-                <input id="direct-url" class="input" type="url" inputmode="url" placeholder="https://…" required>
+                <input id="direct-url" class="input" type="url" inputmode="url" placeholder="https://… (any video page, .mp4, .m3u8, …)" required>
                 <button type="button" id="direct-add-btn" class="btn btn-ghost" title="Add to queue">+</button>
               </div>
             </div>
@@ -1359,7 +1434,7 @@ HTML_TEMPLATE = """
             <div class="progress-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div id="direct-progress-fill" class="progress-fill"></div></div>
             <button type="button" id="direct-cancel-btn" class="btn btn-danger">Cancel download</button>
           </div>
-          <p class="section-note">Queue multiple URLs with <strong>+</strong>; each link runs in order after the previous finishes.</p>
+          <p class="section-note">Queue multiple URLs with <strong>+</strong>; each runs in order. Supports any video page, direct .mp4/.m3u8 links, and all platforms listed above.</p>
         </section>
       </div>
     </main>
