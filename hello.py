@@ -6,8 +6,10 @@ import hashlib
 import importlib.metadata
 import logging
 import json
+import mimetypes
 import os
 import re
+import secrets
 import shutil
 import sqlite3
 import subprocess
@@ -49,6 +51,29 @@ QUALITY_CACHE_SCHEMA = "v2"
 REDIS_QUEUE_NAME = os.getenv("PULSEDROP_QUEUE_NAME", "pulsedrop-downloads")
 
 
+def _verbose_api() -> bool:
+    """Full diagnostics in JSON (request_id, detailed /health). Default off for public-facing installs."""
+    return (os.getenv("PULSEDROP_VERBOSE_API") or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _redis_rate_limit_per_minute() -> int:
+    """If > 0 and Redis is configured, enforce per-IP per-route limit (fixed 60s window)."""
+    raw = (os.getenv("PULSEDROP_REDIS_RATE_LIMIT") or "").strip()
+    if not raw:
+        return 0
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 0
+
+
+def _client_ip_for_rate_limit() -> str:
+    forwarded = (request.headers.get("X-Forwarded-For") or "").strip()
+    if forwarded:
+        return forwarded.split(",")[0].strip() or "unknown"
+    return (request.remote_addr or "unknown").strip() or "unknown"
+
+
 class APIError(Exception):
     def __init__(self, message: str, status_code: int = 400, code: str = "bad_request"):
         super().__init__(message)
@@ -72,6 +97,7 @@ class DownloadJob:
     download_name: str = ""
     retry_count: int = 0
     created_at: float = field(default_factory=time.time)
+    owner_id: str = ""
 
 
 def _db_connect() -> sqlite3.Connection:
@@ -104,6 +130,13 @@ def init_db() -> None:
             )
             """
         )
+        _ensure_owner_id_column(conn)
+
+
+def _ensure_owner_id_column(conn: sqlite3.Connection) -> None:
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(jobs)").fetchall()}
+    if "owner_id" not in cols:
+        conn.execute("ALTER TABLE jobs ADD COLUMN owner_id TEXT NOT NULL DEFAULT ''")
 
 
 def persist_job(job: DownloadJob) -> None:
@@ -114,8 +147,8 @@ def persist_job(job: DownloadJob) -> None:
             INSERT INTO jobs (
                 job_id, mode, status, progress_percent, speed_text, eta_text,
                 detail, error, temp_dir, artifact_path, download_name, retry_count,
-                created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                created_at, updated_at, owner_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(job_id) DO UPDATE SET
                 mode=excluded.mode,
                 status=excluded.status,
@@ -128,7 +161,8 @@ def persist_job(job: DownloadJob) -> None:
                 artifact_path=excluded.artifact_path,
                 download_name=excluded.download_name,
                 retry_count=excluded.retry_count,
-                updated_at=excluded.updated_at
+                updated_at=excluded.updated_at,
+                owner_id=excluded.owner_id
             """,
             (
                 job.job_id,
@@ -145,6 +179,7 @@ def persist_job(job: DownloadJob) -> None:
                 int(job.retry_count),
                 float(job.created_at),
                 float(now),
+                job.owner_id or "",
             ),
         )
 
@@ -164,7 +199,15 @@ def _job_from_row(row: sqlite3.Row) -> DownloadJob:
         download_name=row["download_name"],
         retry_count=int(row["retry_count"]),
         created_at=float(row["created_at"]),
+        owner_id=_row_owner_id(row),
     )
+
+
+def _row_owner_id(row: sqlite3.Row) -> str:
+    try:
+        return str(row["owner_id"] or "")
+    except (KeyError, IndexError):
+        return ""
 
 
 def load_job_from_db(job_id: str) -> DownloadJob | None:
@@ -182,6 +225,39 @@ def list_recent_jobs(limit: int = 20) -> list[DownloadJob]:
             (int(max(1, limit)),),
         ).fetchall()
     return [_job_from_row(row) for row in rows]
+
+
+def list_recent_jobs_for_owner(owner_id: str, limit: int = 25) -> list[DownloadJob]:
+    oid = (owner_id or "").strip()
+    if not oid:
+        return []
+    lim = int(max(1, min(100, limit)))
+    with _db_connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM jobs WHERE owner_id = ? ORDER BY updated_at DESC LIMIT ?",
+            (oid, lim),
+        ).fetchall()
+    return [_job_from_row(row) for row in rows]
+
+
+def _request_owner_id() -> str | None:
+    v = (request.headers.get("X-Pulse-Client") or request.headers.get("X-Pulse-Owner") or "").strip()
+    if v:
+        return v
+    c = (request.cookies.get("PulseClientId") or "").strip()
+    return c if c else None
+
+
+def _job_accessible_by_requester(job: DownloadJob, owner: str | None) -> bool:
+    """Legacy rows have empty owner_id — keep working for single-user upgrades; new jobs are scoped."""
+    stored = (job.owner_id or "").strip()
+    if not stored:
+        return True
+    if not owner:
+        return False
+    if len(stored) != len(owner):
+        return False
+    return secrets.compare_digest(stored, owner)
 
 
 def delete_job_from_db(job_id: str) -> None:
@@ -206,10 +282,21 @@ def _json_error(
     code: str = "bad_request",
     details: dict | None = None,
 ) -> tuple[Response, int]:
-    payload = {"error": message, "code": code, "request_id": _request_id()}
-    if details:
-        payload["details"] = details
+    payload: dict = {"error": message, "code": code}
+    if _verbose_api():
+        payload["request_id"] = _request_id()
+        if details:
+            payload["details"] = details
     return jsonify(payload), status_code
+
+
+def _with_optional_request_id(body: dict) -> dict:
+    body = dict(body)
+    if _verbose_api():
+        body["request_id"] = _request_id()
+    else:
+        body.pop("request_id", None)
+    return body
 
 
 @APP.before_request
@@ -217,13 +304,73 @@ def before_request_logging() -> None:
     incoming = request.headers.get("X-Request-ID") or request.headers.get("X-Request-Id")
     g.request_id = (incoming or uuid.uuid4().hex[:12]).strip()
     g.request_start = time.time()
+    _maybe_enforce_redis_rate_limit()
+
+
+def _maybe_enforce_redis_rate_limit() -> None:
+    limit = _redis_rate_limit_per_minute()
+    if limit <= 0:
+        return
+    path = request.path or ""
+    if path not in {
+        "/qualities",
+        "/direct-qualities",
+        "/playlist-qualities",
+        "/start-download",
+    }:
+        return
+    redis_conn = get_redis_connection()
+    if redis_conn is None:
+        return
+    key = f"pulsedrop:rl:{_client_ip_for_rate_limit()}:{path}"
+    try:
+        n = int(redis_conn.incr(key))
+        if n == 1:
+            redis_conn.expire(key, 60)
+        if n > limit:
+            LOGGER.warning(
+                "rate_limited ip=%s path=%s count=%s limit=%s",
+                _client_ip_for_rate_limit(),
+                path,
+                n,
+                limit,
+            )
+            raise APIError("Too many requests. Please wait a minute and try again.", 429, "rate_limited")
+    except APIError:
+        raise
+    except Exception as exc:
+        LOGGER.warning("redis_rate_limit_skip error=%s", str(exc))
 
 
 @APP.after_request
 def after_request_logging(response: Response) -> Response:
     rid = _request_id()
     elapsed_ms = int((time.time() - float(getattr(g, "request_start", time.time()))) * 1000)
-    response.headers["X-Request-ID"] = rid
+    if _verbose_api():
+        response.headers["X-Request-ID"] = rid
+    issued = getattr(g, "pulse_client_cookie", None)
+    if isinstance(issued, str) and issued.strip():
+        response.set_cookie(
+            "PulseClientId",
+            issued.strip(),
+            max_age=365 * 24 * 3600,
+            httponly=True,
+            samesite="Lax",
+            secure=bool(request.is_secure),
+            path="/",
+        )
+    else:
+        client_hdr = (request.headers.get("X-Pulse-Client") or request.headers.get("X-Pulse-Owner") or "").strip()
+        if client_hdr:
+            response.set_cookie(
+                "PulseClientId",
+                client_hdr,
+                max_age=365 * 24 * 3600,
+                httponly=True,
+                samesite="Lax",
+                secure=bool(request.is_secure),
+                path="/",
+            )
     LOGGER.info(
         "request_complete request_id=%s method=%s path=%s status=%s elapsed_ms=%s",
         rid,
@@ -316,6 +463,7 @@ def enqueue_download_job(
     label: str,
     cookies_file: str | None,
     proxy_url: str | None,
+    owner_id: str,
 ) -> bool:
     redis_conn = get_redis_connection()
     if redis_conn is None:
@@ -328,6 +476,7 @@ def enqueue_download_job(
         "label": label,
         "cookies_file": cookies_file or "",
         "proxy_url": proxy_url or "",
+        "owner_id": owner_id or "",
     }
     redis_conn.rpush(REDIS_QUEUE_NAME, json.dumps(payload))
     return True
@@ -596,28 +745,6 @@ HTML_TEMPLATE = """
       font-size: 0.9375rem;
       max-width: 48rem;
     }
-
-    .badge-row {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 8px;
-      margin-top: 20px;
-    }
-    .badge {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      padding: 6px 12px;
-      border-radius: 999px;
-      font-size: 0.75rem;
-      font-weight: 600;
-      border: 1px solid var(--border);
-      background: rgba(255, 255, 255, 0.03);
-      color: var(--text-muted);
-    }
-    .badge.ok { color: #86efac; border-color: rgba(34, 197, 94, 0.35); background: rgba(34, 197, 94, 0.08); }
-    .badge.warn { color: #fde047; border-color: rgba(234, 179, 8, 0.35); background: rgba(234, 179, 8, 0.08); }
-    .badge.err { color: #fca5a5; border-color: rgba(248, 113, 113, 0.35); background: rgba(248, 113, 113, 0.08); }
 
     .tabs {
       display: flex;
@@ -949,22 +1076,9 @@ HTML_TEMPLATE = """
 
     /* Mobile-first: touch targets, no horizontal scroll, readable tables */
     @media (max-width: 768px) {
-      .app-header { margin-bottom: 18px; }
+      .app-shell { max-width: 100%; }
+      .app-header { margin-bottom: 16px; }
       .product-subtitle { font-size: 0.875rem; }
-      .badge-row {
-        flex-wrap: nowrap;
-        overflow-x: auto;
-        -webkit-overflow-scrolling: touch;
-        gap: 8px;
-        padding-bottom: 4px;
-        margin-left: -2px;
-        margin-right: -2px;
-        padding-left: 2px;
-        padding-right: 2px;
-        scrollbar-width: none;
-      }
-      .badge-row::-webkit-scrollbar { display: none; }
-      .badge { flex: 0 0 auto; white-space: nowrap; }
 
       .tabs {
         flex-direction: row;
@@ -1146,7 +1260,6 @@ HTML_TEMPLATE = """
       <p class="product-kicker">Self-hosted media</p>
       <h1 class="product-title">PulseDrop</h1>
       <p class="product-subtitle">Fetch qualities, then download in your browser — single videos, playlists (ZIP), or direct links with a queue.</p>
-      <div class="badge-row" id="health-badges" aria-live="polite"></div>
     </header>
 
     <nav class="tabs" role="tablist" aria-label="Download mode">
@@ -1252,9 +1365,7 @@ HTML_TEMPLATE = """
     </main>
 
     <footer class="app-footer">
-      For personal / permitted content only. Vuleo Ulta palta download korben na, ami kintu sob dekhtesi
-      <br>
-      Developed By Rakibul Islam Sifat
+      Vuleo Ulta palta download korben na
       <br>
       GitHub: <a class="link-download" href="https://github.com/rakib-007" target="_blank" rel="noopener noreferrer">github.com/rakib-007</a>
     </footer>
@@ -1285,10 +1396,30 @@ HTML_TEMPLATE = """
     const directProgress = document.getElementById('direct-progress');
     const directProgressText = document.getElementById('direct-progress-text');
     const directProgressFill = document.getElementById('direct-progress-fill');
-    const healthBadges = document.getElementById('health-badges');
     const ACTIVE_JOBS_STORAGE_KEY = 'pulseActiveJobs';
     const DOWNLOADED_JOBS_STORAGE_KEY = 'pulseDownloadedJobs';
+    const CLIENT_ID_STORAGE_KEY = 'pulseClientId';
     const activePollers = {};
+
+    function getPulseClientId() {
+      try {
+        let id = localStorage.getItem(CLIENT_ID_STORAGE_KEY);
+        if (!id) {
+          id = crypto.randomUUID();
+          localStorage.setItem(CLIENT_ID_STORAGE_KEY, id);
+        }
+        return id;
+      } catch (e) {
+        return 'fallback-' + Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
+      }
+    }
+
+    function rememberClientTokenFromResponse(data) {
+      if (!data || typeof data !== 'object' || !data.client_token) return;
+      try {
+        localStorage.setItem(CLIENT_ID_STORAGE_KEY, String(data.client_token));
+      } catch (e) { /* ignore */ }
+    }
 
     function getActiveJobs() {
       try {
@@ -1357,57 +1488,12 @@ HTML_TEMPLATE = """
       document.body.removeChild(anchor);
     }
 
-        function showBadges(items) {
-            healthBadges.innerHTML = '';
-            for (const item of items) {
-                const span = document.createElement('span');
-                span.className = `badge ${item.level}`;
-                span.textContent = `${item.label}: ${item.value}`;
-                healthBadges.appendChild(span);
-            }
-        }
-
-        async function loadHealth() {
-            try {
-                const resp = await fetch('/health');
-                const data = await resp.json();
-                if (!resp.ok) {
-                    showBadges([{ label: 'Service', value: 'Health check failed', level: 'err' }]);
-                    return;
-                }
-
-                showBadges([
-                    {
-                        label: 'FFmpeg',
-                        value: data.ffmpeg.available ? 'Available' : 'Missing',
-                        level: data.ffmpeg.available ? 'ok' : 'warn',
-                    },
-                    {
-                        label: 'JS Runtime',
-                        value: data.js_runtime.available ? data.js_runtime.name : 'Missing',
-                        level: data.js_runtime.available ? 'ok' : 'warn',
-                    },
-                    {
-                        label: 'SQLite',
-                        value: data.sqlite.available ? 'Ready' : 'Error',
-                        level: data.sqlite.available ? 'ok' : 'err',
-                    },
-                    {
-                        label: 'API Status',
-                        value: data.status,
-                        level: data.status === 'ok' ? 'ok' : 'warn',
-                    },
-                ]);
-            } catch (err) {
-                showBadges([{ label: 'Service', value: 'Offline', level: 'err' }]);
-            }
-        }
-
         async function fetchJsonWithTimeout(url, options = {}, timeoutMs = 18000) {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
       try {
-        const resp = await fetch(url, { ...options, signal: controller.signal });
+        const headers = Object.assign({}, options.headers || {}, { 'X-Pulse-Client': getPulseClientId() });
+        const resp = await fetch(url, { ...options, headers, signal: controller.signal });
         const data = await resp.json();
         return { resp, data };
       } finally {
@@ -1431,7 +1517,7 @@ HTML_TEMPLATE = """
     async function startDownloadJob(payload, mode) {
       const resp = await fetch('/start-download', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-Pulse-Client': getPulseClientId() },
         body: JSON.stringify(payload),
       });
       const data = await resp.json();
@@ -1439,6 +1525,7 @@ HTML_TEMPLATE = """
                 const req = data.request_id ? ` [request ${data.request_id}]` : '';
                 throw new Error((data.error || 'Unable to start download') + req);
             }
+      rememberClientTokenFromResponse(data);
       setActiveJob(mode, data.job_id);
       pollJob(data.job_id, mode);
     }
@@ -1467,7 +1554,9 @@ HTML_TEMPLATE = """
 
       const timer = setInterval(async () => {
         try {
-          const resp = await fetch('/download-status/' + encodeURIComponent(jobId));
+          const resp = await fetch('/download-status/' + encodeURIComponent(jobId), {
+            headers: { 'X-Pulse-Client': getPulseClientId() },
+          });
           const state = await resp.json();
           if (!resp.ok) throw new Error(state.error || 'Status check failed');
 
@@ -1668,7 +1757,7 @@ HTML_TEMPLATE = """
                     };
                     const resp = await fetch('/start-download', {
                         method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
+                        headers: { 'Content-Type': 'application/json', 'X-Pulse-Client': getPulseClientId() },
                         body: JSON.stringify(payload),
                     });
                     const data = await resp.json();
@@ -1677,6 +1766,7 @@ HTML_TEMPLATE = """
                         directProgressText.textContent = 'Failed: ' + (data.error || 'Unable to start download') + req;
                         return;
                     }
+                    rememberClientTokenFromResponse(data);
                     currentDownloadJobId = data.job_id;
                     setActiveJob('direct', data.job_id);
                     pollJob(data.job_id, 'direct');
@@ -1889,7 +1979,7 @@ HTML_TEMPLATE = """
         try {
           await fetch('/cancel-download', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', 'X-Pulse-Client': getPulseClientId() },
             body: JSON.stringify({ job_id: currentDownloadJobId })
           });
           currentDownloadJobId = null;
@@ -1914,7 +2004,9 @@ HTML_TEMPLATE = """
       }
 
       try {
-        const resp = await fetch('/active-jobs');
+        const resp = await fetch('/active-jobs', {
+          headers: { 'X-Pulse-Client': getPulseClientId() },
+        });
         const data = await resp.json();
         if (!resp.ok || !Array.isArray(data.jobs)) return;
         for (const job of data.jobs) {
@@ -1958,7 +2050,6 @@ HTML_TEMPLATE = """
     // Restore queue UI on page load
     updateDirectQueueUI();
     restoreActiveJobs();
-    loadHealth();
   </script>
 </body>
 </html>
@@ -2055,20 +2146,107 @@ def _best_video_with_audio_preference(candidates: list[Path]) -> Path | None:
 
 
 def platform_name(url: str) -> str | None:
-    host = (urlparse(url).netloc or "").lower()
-    if "youtube.com" in host or "youtu.be" in host:
+    host = (urlparse(url).netloc or "").lower().lstrip("www.")
+    if "youtube.com" in host or "youtu.be" in host or "youtube-nocookie.com" in host:
         return "YouTube"
-    if "facebook.com" in host or "fb.watch" in host:
+    if "facebook.com" in host or "fb.watch" in host or host == "fb.com":
         return "Facebook"
     if "instagram.com" in host:
         return "Instagram"
-    if "tiktok.com" in host:
+    if "tiktok.com" in host or "vt.tiktok.com" in host:
         return "TikTok"
+    if "twitter.com" in host or "x.com" in host:
+        return "Twitter"
+    if "reddit.com" in host or "v.redd.it" in host or host == "redd.it":
+        return "Reddit"
+    if "vimeo.com" in host:
+        return "Vimeo"
+    if "dailymotion.com" in host or host == "dai.ly":
+        return "Dailymotion"
+    if "twitch.tv" in host:
+        return "Twitch"
+    if "bilibili.com" in host or host == "b23.tv":
+        return "Bilibili"
+    if "rumble.com" in host:
+        return "Rumble"
+    if "odysee.com" in host or "lbry.tv" in host:
+        return "Odysee"
+    if "streamable.com" in host:
+        return "Streamable"
+    if "kick.com" in host:
+        return "Kick"
+    if "threads.net" in host:
+        return "Threads"
+    if "linkedin.com" in host:
+        return "LinkedIn"
+    if "pinterest.com" in host or "pin.it" in host:
+        return "Pinterest"
+    if "vk.com" in host:
+        return "VK"
+    if "likee.video" in host or "likee.com" in host:
+        return "Likee"
+    if "snapchat.com" in host:
+        return "Snapchat"
+    if "tumblr.com" in host:
+        return "Tumblr"
     return None
 
 
 def safe_output_template() -> str:
     return "%(title).180B [%(id)s].%(ext)s"
+
+
+# Up-to-date UA strings; keeping these recent avoids UA-based blocking on many sites.
+_UA_DESKTOP = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/133.0.0.0 Safari/537.36"
+)
+_UA_MOBILE = (
+    "Mozilla/5.0 (Linux; Android 14; Pixel 8) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/133.0.0.0 Mobile Safari/537.36"
+)
+_UA_SAFARI_MACOS = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_4) "
+    "AppleWebKit/605.1.15 (KHTML, like Gecko) "
+    "Version/17.4 Safari/605.1.15"
+)
+
+
+def _make_probe_headers(mobile: bool = False) -> dict:
+    """Full realistic browser headers — many sites reject requests without Sec-CH-UA / Sec-Fetch-* fields."""
+    if mobile:
+        return {
+            "User-Agent": _UA_MOBILE,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9",
+            "Accept-Encoding": "gzip, deflate, br",
+            "Sec-Fetch-Dest": "document",
+            "Sec-Fetch-Mode": "navigate",
+            "Sec-Fetch-Site": "none",
+            "Sec-Fetch-User": "?1",
+            "Sec-CH-UA": '"Google Chrome";v="133", "Not-A.Brand";v="99", "Chromium";v="133"',
+            "Sec-CH-UA-Mobile": "?1",
+            "Sec-CH-UA-Platform": '"Android"',
+            "Upgrade-Insecure-Requests": "1",
+            "DNT": "1",
+        }
+    return {
+        "User-Agent": _UA_DESKTOP,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Accept-Encoding": "gzip, deflate, br",
+        "Sec-Fetch-Dest": "document",
+        "Sec-Fetch-Mode": "navigate",
+        "Sec-Fetch-Site": "none",
+        "Sec-Fetch-User": "?1",
+        "Sec-CH-UA": '"Google Chrome";v="133", "Not-A.Brand";v="99", "Chromium";v="133"',
+        "Sec-CH-UA-Mobile": "?0",
+        "Sec-CH-UA-Platform": '"Windows"',
+        "Upgrade-Insecure-Requests": "1",
+        "DNT": "1",
+    }
 
 
 def format_size(value: int | float | None) -> str:
@@ -2111,9 +2289,8 @@ def ensure_valid_url(url: str) -> tuple[str, str]:
     if not normalized or not re.match(r"^https?://", normalized, flags=re.IGNORECASE):
         raise ValueError("Please provide a valid URL that starts with http:// or https://")
     platform = platform_name(normalized)
-    if not platform:
-        raise ValueError("Unsupported URL. Use YouTube, Facebook, Instagram, or TikTok links.")
-    return normalized, platform
+    # Unknown platforms are passed to yt-dlp's generic extractor — it supports 1000+ sites.
+    return normalized, platform or "Web"
 
 
 def ensure_http_url(url: str) -> str:
@@ -2298,29 +2475,44 @@ def _youtube_env_overrides() -> dict:
 
 
 def _youtube_extractor_args(cookie_enabled: bool = False) -> dict:
-    # On hosted providers, web/mweb clients with cookies are often more reliable than android-only flows.
-    player_clients = ["web", "mweb", "tv_embedded", "android"] if cookie_enabled else ["android", "web", "mweb", "tv_embedded"]
-    yt_args: dict[str, list[str]] = {"player_client": player_clients}
+    # Broad client list so yt-dlp picks the first working one per request.
+    if cookie_enabled:
+        clients = ["web", "ios", "mweb", "tv_embedded", "web_embedded", "android"]
+    else:
+        clients = ["ios", "android", "web", "mweb", "tv_embedded", "web_embedded"]
+    yt_args: dict[str, list[str]] = {"player_client": clients}
     yt_args.update(_youtube_env_overrides())
     return {"youtube": yt_args}
 
 
 def _youtube_extractor_profiles(cookie_enabled: bool = False) -> list[dict]:
-    # With cookies, prioritize web-like clients first for account-auth flows.
+    """Ordered list of extractor profiles tried in sequence; widest net first."""
+    base_ov = _youtube_env_overrides()
+    def _p(*clients: str) -> dict:
+        yt: dict = {"player_client": list(clients)}
+        yt.update(base_ov)
+        return {"youtube": yt}
+
     if cookie_enabled:
         return [
-            {"youtube": {"player_client": ["web", "mweb", "tv_embedded"]}},
-            {"youtube": {"player_client": ["web"]}},
-            {"youtube": {"player_client": ["mweb"]}},
-            {"youtube": {"player_client": ["tv_embedded"]}},
-            {"youtube": {"player_client": ["android"]}},
+            _p("web", "ios", "mweb", "tv_embedded", "web_embedded", "android"),
+            _p("web", "ios", "mweb"),
+            _p("ios"),
+            _p("web"),
+            _p("mweb"),
+            _p("tv_embedded"),
+            _p("web_embedded"),
+            _p("android"),
         ]
     return [
-        {"youtube": {"player_client": ["android", "web", "mweb", "tv_embedded"]}},
-        {"youtube": {"player_client": ["android"]}},
-        {"youtube": {"player_client": ["web"]}},
-        {"youtube": {"player_client": ["mweb"]}},
-        {"youtube": {"player_client": ["tv_embedded"]}},
+        _p("ios", "android", "web", "mweb", "tv_embedded", "web_embedded"),
+        _p("ios", "android"),
+        _p("ios"),
+        _p("android"),
+        _p("web"),
+        _p("mweb"),
+        _p("tv_embedded"),
+        _p("web_embedded"),
     ]
 
 
@@ -2335,6 +2527,7 @@ def _is_youtube_recoverable_error(exc: Exception) -> bool:
         "failed to extract any player response",
         "unable to download api page",
         "http error 403",
+        "http error 429",
         "signature extraction failed",
         "nsig extraction failed",
         "precondition check failed",
@@ -2343,6 +2536,30 @@ def _is_youtube_recoverable_error(exc: Exception) -> bool:
         "timeout",
         "forcibly closed",
         "handshake",
+        "player response",
+        "could not find js",
+        "sign in to confirm",
+        "confirm you're not a bot",
+        "age-restricted",
+        "join this channel",
+        "members-only",
+    )
+    return any(token in lowered for token in tokens)
+
+
+def _is_generic_recoverable_error(exc: Exception) -> bool:
+    """Errors that should trigger a generic-extractor fallback for non-YouTube sites."""
+    lowered = str(exc).lower()
+    tokens = (
+        "unsupported url",
+        "no suitable extractor",
+        "no video formats found",
+        "unable to extract",
+        "no formats found",
+        "http error 403",
+        "http error 429",
+        "timed out",
+        "timeout",
     )
     return any(token in lowered for token in tokens)
 
@@ -2365,7 +2582,8 @@ def _normalize_youtube_single_url(url: str) -> str:
 
 
 def _extract_info_with_profiles(normalized: str, base_options: dict, download: bool) -> dict:
-    is_youtube = platform_name(normalized) == "YouTube"
+    pname = platform_name(normalized)
+    is_youtube = pname == "YouTube"
     cookie_enabled = bool(base_options.get("cookiefile"))
     profiles = _youtube_extractor_profiles(cookie_enabled=cookie_enabled) if is_youtube else [None]
     last_exc: Exception | None = None
@@ -2387,7 +2605,6 @@ def _extract_info_with_profiles(normalized: str, base_options: dict, download: b
                     if isinstance(fmts, list):
                         counts.append(len(fmts))
             if counts:
-                # Prefer profile that exposes richest per-entry format sets in playlists.
                 return max(counts)
         return 0
 
@@ -2408,10 +2625,43 @@ def _extract_info_with_profiles(normalized: str, base_options: dict, download: b
             last_exc = exc
             if is_youtube and _is_youtube_recoverable_error(exc):
                 continue
+            if not is_youtube:
+                break
             raise
 
     if best_info is not None:
         return best_info
+
+    # --- Generic extractor fallback (non-YouTube / unknown sites) ---
+    # Tries yt-dlp's HTML page scraper: finds embedded video, og:video, m3u8 links, etc.
+    if not is_youtube and last_exc is not None and not download:
+        try:
+            generic_opts = dict(base_options)
+            generic_opts["default_search"] = "auto"
+            generic_opts["no_check_formats"] = True
+            generic_opts["extractor_args"] = {}
+            # Try with mobile UA for sites that hide video on desktop
+            mobile_headers = _make_probe_headers(mobile=True)
+            generic_opts["http_headers"] = mobile_headers
+            with YoutubeDL(generic_opts) as ydl:
+                LOGGER.info("generic_extractor_fallback url=%s", normalized)
+                info = ydl.extract_info(normalized, download=False)
+                if info and (_info_format_count(info) > 0 or info.get("url")):
+                    return info
+        except Exception as gen_exc:
+            LOGGER.info("generic_extractor_fallback_failed url=%s error=%s", normalized, str(gen_exc))
+
+    # --- Alternate mobile probe for non-YouTube known platforms ---
+    if not is_youtube and last_exc is not None and not download:
+        try:
+            mobile_opts = dict(base_options)
+            mobile_opts["http_headers"] = _make_probe_headers(mobile=True)
+            with YoutubeDL(mobile_opts) as ydl:
+                LOGGER.info("mobile_probe_fallback url=%s", normalized)
+                return ydl.extract_info(normalized, download=False)
+        except Exception as mob_exc:
+            LOGGER.info("mobile_probe_fallback_failed url=%s error=%s", normalized, str(mob_exc))
+
     if last_exc:
         raise last_exc
     raise RuntimeError("Could not extract media info with available extractor profiles.")
@@ -2427,46 +2677,35 @@ def build_options(
 ) -> dict:
     ffmpeg_location = resolve_ffmpeg_location()
 
-    # Many sites aggressively block non-browser TLS/HTTP fingerprints.
-    browser_headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/126.0.0.0 Safari/537.36"
-        ),
-        "Accept-Language": "en-US,en;q=0.9",
-    }
-
+    browser_headers = _make_probe_headers()
     fmt = str(selector or DEFAULT_VIDEO_FORMAT)
-    # Prefer merged video+audio, then progressive combined, then explicit merge fallbacks.
+    insecure = (os.getenv("PULSEDROP_INSECURE_SSL") or "").strip().lower() in {"1", "true", "yes", "on"}
     options = {
         "format": fmt,
         "outtmpl": output_template,
         "noplaylist": not playlist_mode,
-        # Let yt-dlp/ffmpeg pick a safe merge container automatically (often mkv when needed).
-        # Forcing an MP4 remux can result in missing audio on sites that deliver Opus/Vorbis audio.
-        "concurrent_fragment_downloads": 8,
-        "retries": 30,
-        "fragment_retries": 30,
-        "extractor_retries": 5,
-        "socket_timeout": 45,
-        # Force IPv4 to avoid unstable IPv6/TLS handshake paths on some networks.
+        "concurrent_fragment_downloads": 16,
+        "retries": 40,
+        "fragment_retries": 40,
+        "extractor_retries": 8,
+        "socket_timeout": 60,
         "source_address": "0.0.0.0",
         "http_headers": browser_headers,
-        "sleep_interval_requests": 1,
-        "http_chunk_size": 10 * 1024 * 1024,
+        "sleep_interval_requests": 0,
+        "http_chunk_size": 20 * 1024 * 1024,
         "continuedl": True,
         "overwrites": False,
         "quiet": False,
         "skip_unavailable_fragments": True,
         "extractor_args": _youtube_extractor_args(cookie_enabled=bool(cookies_file)),
         "geo_bypass": True,
-        # For playlists: skip entries that can't be downloaded instead of failing entire playlist
         "skip_unavailable_entries": True,
-        # Ignore errors for individual entries
         "ignore_no_formats_error": True,
+        "no_check_formats": True,
+        # Auto-bypass age-gates and consent pop-ups where yt-dlp supports it
+        "age_limit": 99,
     }
-    if (os.getenv("PULSEDROP_INSECURE_SSL") or "").strip().lower() in {"1", "true", "yes", "on"}:
+    if insecure:
         options["nocheckcertificate"] = True
     if progress_hook:
         options["progress_hooks"] = [progress_hook]
@@ -2480,15 +2719,17 @@ def build_options(
         # MKV muxes VP9/Opus + video reliably; MP4 remux often drops non-AAC audio → silent video.
         options["merge_output_format"] = "mkv"
 
-    # aria2c often breaks YouTube DASH merges (video+audio); only use it for single-stream formats.
+    # aria2c: use for single-stream downloads; skip for DASH merges (yt-dlp does those itself).
     if _aria2c_path() and "+" not in fmt:
         options["external_downloader"] = "aria2c"
         options["external_downloader_args"] = [
             "-x16",
             "-s16",
-            "-k1M",
+            "-k4M",
             "--file-allocation=none",
             "--summary-interval=0",
+            "--max-connection-per-server=16",
+            "--min-split-size=4M",
         ]
 
     return options
@@ -2907,33 +3148,43 @@ def _friendly_extract_error(exc: Exception) -> str:
     lowered = msg.lower()
     if "certificate_verify_failed" in lowered or "certificateverifyerror" in lowered:
         return (
-            "TLS certificate verification failed on this host (missing/incorrect CA certificates). "
-            "Fix: install/update CA certs on the server (Linux: install/update 'ca-certificates'), "
-            "or on macOS run the bundled certificates installer for your Python. "
-            "Temporary workaround: set env PULSEDROP_INSECURE_SSL=1 to bypass verification (not recommended)."
+            "TLS certificate verification failed. "
+            "Fix: update CA certs on the server, or set PULSEDROP_INSECURE_SSL=1 as a temporary workaround."
         )
-    if "no video formats found" in lowered or "no formats found" in lowered:
+    if "no video formats found" in lowered or "no formats found" in lowered or "no suitable formats" in lowered:
         return (
-            "YouTube did not expose normal video formats for this request path. "
-            "The app retried with compatibility profiles and audio-capable fallback selectors."
+            "No video formats were found for this link. "
+            "The app retried with multiple client profiles — if the problem persists, add fresh cookies.txt."
         )
-    if "failed to extract any player response" in lowered:
+    if "failed to extract any player response" in lowered or "could not find js" in lowered:
         return (
-            "YouTube changed player response format for this server path. "
-            "The app will fall back to auto-selection; if this repeats, ensure latest yt-dlp is installed on host build."
+            "Could not extract the video player response (YouTube may have changed their page). "
+            "Run: pip install -U yt-dlp to update, then retry."
         )
-    if "sign in to confirm you" in lowered and "bot" in lowered:
+    if ("sign in to confirm" in lowered and "bot" in lowered) or "confirm you're not a bot" in lowered:
         return (
-            "YouTube anti-bot verification blocked this request. "
-            "Provide authenticated cookies and anti-bot hints on hosted servers: set PULSEDROP_COOKIES_TXT (or _B64), "
-            "optionally set PULSEDROP_YT_PO_TOKEN and PULSEDROP_YT_VISITOR_DATA, and if needed set PULSEDROP_PROXY."
+            "Anti-bot check blocked this request. "
+            "Set PULSEDROP_COOKIES_TXT (or _B64) with fresh YouTube cookies, "
+            "and optionally set PULSEDROP_YT_PO_TOKEN + PULSEDROP_YT_VISITOR_DATA."
         )
-    if any(token in lowered for token in ("timed out", "timeout", "10054", "forcibly closed", "handshake")):
-        return "Network/TLS connection failed while reading this link. Try adding cookies.txt, a proxy, or retry in a few moments."
+    if "http error 429" in lowered or "too many requests" in lowered:
+        return "Rate-limited by the server (HTTP 429). Wait a few minutes, or configure PULSEDROP_PROXY to rotate IP."
+    if "http error 403" in lowered or "403 forbidden" in lowered:
+        return "Access denied (HTTP 403). The site may require authentication cookies or a different IP/proxy."
+    if "age-restricted" in lowered or "age_restricted" in lowered or "adult content" in lowered:
+        return "This video is age-restricted. Add authenticated cookies.txt with a signed-in account to download."
+    if "members-only" in lowered or "join this channel" in lowered:
+        return "This video is for channel members only. Add cookies.txt from a subscribed account."
+    if "private" in lowered or ("login" in lowered and "required" in lowered):
+        return "This video is private or requires sign-in. Add cookies.txt from your browser and try again."
+    if "geo" in lowered and ("block" in lowered or "restrict" in lowered or "not available" in lowered):
+        return "This video is not available in this server's region. Configure PULSEDROP_PROXY to a different country."
+    if any(token in lowered for token in ("timed out", "timeout", "10054", "forcibly closed", "handshake", "connection reset")):
+        return "Network error while fetching this link. Check server connectivity, or retry in a moment."
     if "unsupported url" in lowered or "no suitable extractor" in lowered:
-        return "This URL is not supported by the extractor for quality listing. You can still try direct download with Best available."
-    if "private" in lowered or "login" in lowered or "sign in" in lowered:
-        return "This video appears to require authentication. Add cookies.txt from your browser and try again."
+        return "This URL type was not recognized by any extractor. Try the Direct Link tab for generic HTTP video/m3u8 links."
+    if "sign in" in lowered or "login" in lowered:
+        return "This video requires sign-in. Add cookies.txt from your browser and try again."
     return msg
 
 
@@ -3001,9 +3252,11 @@ def _download_with_selector_chain(
     job_id: str,
     retry_detail: str,
 ) -> dict:
-    is_youtube = platform_name(normalized) == "YouTube"
+    pname = platform_name(normalized)
+    is_youtube = pname == "YouTube"
     profiles = _youtube_extractor_profiles(cookie_enabled=bool(cookies_file)) if is_youtube else [None]
     last_exc: Exception | None = None
+    retry_total = 0
     for idx, selector in enumerate(selectors):
         ensure_job_not_cancelled(job_id)
         base_options = build_options(
@@ -3026,15 +3279,16 @@ def _download_with_selector_chain(
             except Exception as exc:
                 selector_exc = exc
                 last_exc = exc
+                retry_total += 1
                 recoverable = _is_format_unavailable_error(exc) or (is_youtube and _is_youtube_recoverable_error(exc))
                 if recoverable and profile_idx < len(profiles) - 1:
                     update_job(
                         job_id,
                         status="retrying",
-                        detail="Switching YouTube extractor profile...",
+                        detail=f"Trying client profile {profile_idx + 2}/{len(profiles)}...",
                         speed_text="0 B/s",
                         eta_text="--",
-                        retry_count=max(1, idx + profile_idx + 1),
+                        retry_count=retry_total,
                     )
                     continue
                 break
@@ -3042,7 +3296,7 @@ def _download_with_selector_chain(
         if selector_exc is not None:
             recoverable_selector = _is_format_unavailable_error(selector_exc) or (
                 is_youtube and _is_youtube_recoverable_error(selector_exc)
-            )
+            ) or (not is_youtube and _is_generic_recoverable_error(selector_exc))
             if recoverable_selector and idx < len(selectors) - 1:
                 update_job(
                     job_id,
@@ -3050,10 +3304,38 @@ def _download_with_selector_chain(
                     detail=retry_detail,
                     speed_text="0 B/s",
                     eta_text="--",
-                    retry_count=idx + 1,
+                    retry_count=retry_total,
                 )
                 continue
             raise selector_exc
+
+    # --- Mobile UA retry for non-YouTube blocked requests ---
+    if not is_youtube and last_exc is not None and _is_generic_recoverable_error(last_exc):
+        ensure_job_not_cancelled(job_id)
+        try:
+            mobile_opts = build_options(
+                output_template,
+                cookies_file,
+                proxy_url,
+                playlist_mode=playlist_mode,
+                selector=selectors[0],
+                progress_hook=progress_hook,
+            )
+            mobile_opts["http_headers"] = _make_probe_headers(mobile=True)
+            update_job(
+                job_id,
+                status="retrying",
+                detail="Retrying with mobile browser profile...",
+                speed_text="0 B/s",
+                eta_text="--",
+                retry_count=retry_total + 1,
+            )
+            with YoutubeDL(mobile_opts) as ydl:
+                LOGGER.info("mobile_download_fallback job_id=%s url=%s", job_id, normalized)
+                return ydl.extract_info(normalized, download=True)
+        except Exception as mob_exc:
+            LOGGER.warning("mobile_download_fallback_failed job_id=%s error=%s", job_id, str(mob_exc))
+            last_exc = mob_exc
 
     # Final nuclear fallback for YouTube: bypass format validation when all selectors fail
     if is_youtube and last_exc and _is_format_unavailable_error(last_exc):
@@ -3114,42 +3396,65 @@ def ensure_job_not_cancelled(job_id: str) -> None:
         raise RuntimeError("Download cancelled by user")
 
 
+def _make_base_probe_opts(
+    platform: str | None,
+    cookies_file: str | None,
+    proxy_url: str | None,
+) -> dict:
+    """Shared probe options used for all quality-listing calls."""
+    insecure = (os.getenv("PULSEDROP_INSECURE_SSL") or "").strip().lower() in {"1", "true", "yes", "on"}
+    cookie_enabled = bool(cookies_file)
+    headers = _make_probe_headers()
+
+    opts: dict = {
+        "quiet": True,
+        "noplaylist": True,
+        "retries": 6,
+        "extractor_retries": 4,
+        "socket_timeout": 20,
+        "source_address": "0.0.0.0",
+        "http_headers": headers,
+        "sleep_interval_requests": 0,
+        "allow_unplayable_formats": True,
+        "skip_unavailable_fragments": True,
+        "geo_bypass": True,
+        "no_check_formats": True,
+        "extractor_args": _youtube_extractor_args(cookie_enabled=cookie_enabled),
+    }
+    if insecure:
+        opts["nocheckcertificate"] = True
+    if cookies_file:
+        opts["cookiefile"] = cookies_file
+    if proxy_url:
+        opts["proxy"] = proxy_url
+
+    # Platform-specific tweaks
+    if platform == "Twitter":
+        opts["http_headers"] = dict(headers, **{"Referer": "https://twitter.com/"})
+    elif platform == "Reddit":
+        opts["http_headers"] = dict(headers, **{"Referer": "https://www.reddit.com/"})
+    elif platform == "Facebook":
+        opts["http_headers"] = dict(headers, **{"Referer": "https://www.facebook.com/"})
+    elif platform == "TikTok":
+        mobile_h = _make_probe_headers(mobile=True)
+        opts["http_headers"] = mobile_h
+    elif platform == "Instagram":
+        opts["http_headers"] = dict(headers, **{"Referer": "https://www.instagram.com/"})
+    elif platform == "Bilibili":
+        opts["http_headers"] = dict(headers, **{
+            "Referer": "https://www.bilibili.com/",
+            "Origin": "https://www.bilibili.com",
+        })
+
+    return opts
+
+
 def extract_quality_options(url: str, cookies_file: str | None = None, proxy_url: str | None = None) -> dict:
     normalized, platform = ensure_valid_url(url)
     if platform == "YouTube":
         normalized = _normalize_youtube_single_url(normalized)
     cookies_file = _resolve_cookie_file(cookies_file)
-
-    browser_headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/126.0.0.0 Safari/537.36"
-        ),
-        "Accept-Language": "en-US,en;q=0.9",
-    }
-
-    info_opts = {
-        "quiet": True,
-        "noplaylist": True,
-        "retries": 4,
-        "extractor_retries": 2,
-        "socket_timeout": 15,
-        "source_address": "0.0.0.0",
-        "http_headers": browser_headers,
-        "sleep_interval_requests": 0,
-        # Allow format extraction even if some formats are unavailable
-        "allow_unplayable_formats": True,
-        "skip_unavailable_fragments": True,
-        "extractor_args": _youtube_extractor_args(cookie_enabled=bool(cookies_file)),
-        "geo_bypass": True,
-    }
-    if (os.getenv("PULSEDROP_INSECURE_SSL") or "").strip().lower() in {"1", "true", "yes", "on"}:
-        info_opts["nocheckcertificate"] = True
-    if cookies_file:
-        info_opts["cookiefile"] = cookies_file
-    if proxy_url:
-        info_opts["proxy"] = proxy_url
+    info_opts = _make_base_probe_opts(platform, cookies_file, proxy_url)
 
     try:
         info = _extract_info_with_profiles(normalized, info_opts, download=False)
@@ -3199,37 +3504,8 @@ def extract_quality_options(url: str, cookies_file: str | None = None, proxy_url
 def extract_direct_quality_options(url: str, cookies_file: str | None = None, proxy_url: str | None = None) -> dict:
     normalized = ensure_http_url(url)
     cookies_file = _resolve_cookie_file(cookies_file)
-
-    browser_headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/126.0.0.0 Safari/537.36"
-        ),
-        "Accept-Language": "en-US,en;q=0.9",
-    }
-
-    info_opts = {
-        "quiet": True,
-        "noplaylist": True,
-        "retries": 4,
-        "extractor_retries": 2,
-        "socket_timeout": 15,
-        "source_address": "0.0.0.0",
-        "http_headers": browser_headers,
-        "sleep_interval_requests": 0,
-        # Allow format extraction even if some formats are unavailable
-        "allow_unplayable_formats": True,
-        "skip_unavailable_fragments": True,
-        "extractor_args": _youtube_extractor_args(cookie_enabled=bool(cookies_file)),
-        "geo_bypass": True,
-    }
-    if (os.getenv("PULSEDROP_INSECURE_SSL") or "").strip().lower() in {"1", "true", "yes", "on"}:
-        info_opts["nocheckcertificate"] = True
-    if cookies_file:
-        info_opts["cookiefile"] = cookies_file
-    if proxy_url:
-        info_opts["proxy"] = proxy_url
+    detected_platform = platform_name(normalized)
+    info_opts = _make_base_probe_opts(detected_platform, cookies_file, proxy_url)
 
     try:
         info = _extract_info_with_profiles(normalized, info_opts, download=False)
@@ -3274,40 +3550,10 @@ def extract_direct_quality_options(url: str, cookies_file: str | None = None, pr
 def extract_playlist_quality_options(url: str, cookies_file: str | None = None, proxy_url: str | None = None) -> dict:
     normalized, platform = ensure_valid_url(url)
     cookies_file = _resolve_cookie_file(cookies_file)
-
-    browser_headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/126.0.0.0 Safari/537.36"
-        ),
-        "Accept-Language": "en-US,en;q=0.9",
-    }
-
-    info_opts = {
-        "quiet": True,
-        "noplaylist": False,
-        # Probe only a small sample for quality listing; full playlist is used at download time.
-        "playlist_items": "1-8",
-        "lazy_playlist": True,
-        "retries": 4,
-        "extractor_retries": 2,
-        "socket_timeout": 15,
-        "source_address": "0.0.0.0",
-        "http_headers": browser_headers,
-        "sleep_interval_requests": 0,
-        # Allow format extraction even if some formats are unavailable
-        "allow_unplayable_formats": True,
-        "skip_unavailable_fragments": True,
-        "extractor_args": _youtube_extractor_args(cookie_enabled=bool(cookies_file)),
-        "geo_bypass": True,
-    }
-    if (os.getenv("PULSEDROP_INSECURE_SSL") or "").strip().lower() in {"1", "true", "yes", "on"}:
-        info_opts["nocheckcertificate"] = True
-    if cookies_file:
-        info_opts["cookiefile"] = cookies_file
-    if proxy_url:
-        info_opts["proxy"] = proxy_url
+    info_opts = _make_base_probe_opts(platform, cookies_file, proxy_url)
+    info_opts["noplaylist"] = False
+    info_opts["playlist_items"] = "1-8"
+    info_opts["lazy_playlist"] = True
 
     try:
         info = _extract_info_with_profiles(normalized, info_opts, download=False)
@@ -3854,6 +4100,7 @@ def health() -> Response:
     redis_ok = False
     redis_error = ""
     queue_depth = 0
+    redis_url_configured = bool(_redis_url())
     try:
         redis_conn = get_redis_connection()
         if redis_conn is not None:
@@ -3863,26 +4110,44 @@ def health() -> Response:
         redis_ok = False
         redis_error = str(exc)
 
+    if _verbose_api():
+        return jsonify(
+            {
+                "request_id": _request_id(),
+                "status": "ok" if db_ok else "degraded",
+                "yt_dlp": {
+                    "version": _yt_dlp_version(),
+                    "optional_python": _optional_python_extras(),
+                    "hint": "Keep yt-dlp updated (pip install -U yt-dlp). Optional packages are listed in requirements.txt.",
+                },
+                "ffmpeg": {"available": ffmpeg_ok},
+                "ffprobe": {"available": ffprobe_ok},
+                "js_runtime": {"available": bool(js_runtime), "name": js_runtime or "none"},
+                "cookies_env": cookies_env,
+                "sqlite": {"available": db_ok, "error": db_error},
+                "redis": {
+                    "available": redis_ok,
+                    "url_configured": redis_url_configured,
+                    "error": redis_error,
+                    "queue": REDIS_QUEUE_NAME,
+                    "pending_jobs": queue_depth,
+                },
+                "proxy": {"configured": proxy_configured, "note": "Set PULSEDROP_PROXY on the server if needed."},
+                "youtube_auth": {
+                    "po_token_configured": bool((os.getenv("PULSEDROP_YT_PO_TOKEN") or "").strip()),
+                    "visitor_data_configured": bool((os.getenv("PULSEDROP_YT_VISITOR_DATA") or "").strip()),
+                },
+            }
+        )
     return jsonify(
         {
-            "request_id": _request_id(),
             "status": "ok" if db_ok else "degraded",
-            "yt_dlp": {
-                "version": _yt_dlp_version(),
-                "optional_python": _optional_python_extras(),
-                "hint": "Keep yt-dlp updated (pip install -U yt-dlp). Optional packages are listed in requirements.txt.",
-            },
-            "ffmpeg": {"available": ffmpeg_ok},
-            "ffprobe": {"available": ffprobe_ok},
-            "js_runtime": {"available": bool(js_runtime), "name": js_runtime or "none"},
-            "cookies_env": cookies_env,
-            "sqlite": {"available": db_ok, "error": db_error},
-            "redis": {"available": redis_ok, "error": redis_error, "queue": REDIS_QUEUE_NAME, "pending_jobs": queue_depth},
-            "proxy": {"configured": proxy_configured, "note": "Set PULSEDROP_PROXY on the server if needed."},
-            "youtube_auth": {
-                "po_token_configured": bool((os.getenv("PULSEDROP_YT_PO_TOKEN") or "").strip()),
-                "visitor_data_configured": bool((os.getenv("PULSEDROP_YT_VISITOR_DATA") or "").strip()),
-            },
+            "ffmpeg": ffmpeg_ok,
+            "ffprobe": ffprobe_ok,
+            "js_runtime": bool(js_runtime),
+            "database": db_ok,
+            "redis": redis_ok,
+            "redis_url_configured": redis_url_configured,
         }
     )
 
@@ -3903,16 +4168,14 @@ def qualities() -> Response:
             and len(cached_qualities) <= 1
             and platform_name(url) == "YouTube"
         ):
-            cached["request_id"] = _request_id()
             cached["cached"] = True
-            return jsonify(cached)
+            return jsonify(_with_optional_request_id(cached))
         # Re-probe YouTube if cached list looks truncated (common with transient extractor/client limits).
         LOGGER.info("quality_cache_bypass request_id=%s reason=truncated_youtube url=%s", _request_id(), url)
     result = extract_quality_options(url, cookies_file=cookies_file, proxy_url=proxy_url)
     _quality_cache_set("single", url, cookies_file, proxy_url, result)
-    result["request_id"] = _request_id()
     result["cached"] = False
-    return jsonify(result)
+    return jsonify(_with_optional_request_id(result))
 
 
 @APP.route("/direct-qualities", methods=["POST"])
@@ -3925,14 +4188,12 @@ def direct_qualities() -> Response:
     cookies_file = _resolve_cookie_file(raw_cookies_file)
     cached = _quality_cache_get("direct", url, cookies_file, proxy_url)
     if cached:
-        cached["request_id"] = _request_id()
         cached["cached"] = True
-        return jsonify(cached)
+        return jsonify(_with_optional_request_id(cached))
     result = extract_direct_quality_options(url, cookies_file=cookies_file, proxy_url=proxy_url)
     _quality_cache_set("direct", url, cookies_file, proxy_url, result)
-    result["request_id"] = _request_id()
     result["cached"] = False
-    return jsonify(result)
+    return jsonify(_with_optional_request_id(result))
 
 
 @APP.route("/playlist-qualities", methods=["POST"])
@@ -3945,14 +4206,12 @@ def playlist_qualities() -> Response:
     cookies_file = _resolve_cookie_file(raw_cookies_file)
     cached = _quality_cache_get("playlist", url, cookies_file, proxy_url)
     if cached:
-        cached["request_id"] = _request_id()
         cached["cached"] = True
-        return jsonify(cached)
+        return jsonify(_with_optional_request_id(cached))
     result = extract_playlist_quality_options(url, cookies_file=cookies_file, proxy_url=proxy_url)
     _quality_cache_set("playlist", url, cookies_file, proxy_url, result)
-    result["request_id"] = _request_id()
     result["cached"] = False
-    return jsonify(result)
+    return jsonify(_with_optional_request_id(result))
 
 
 @APP.route("/start-download", methods=["POST"])
@@ -3982,14 +4241,22 @@ def start_download() -> Response:
         raise APIError("Missing quality selector", 400, "missing_selector")
 
     job_id = uuid.uuid4().hex[:12]
-    job = DownloadJob(job_id=job_id, mode=mode, status="queued", detail="Queued")
+    owner = _request_owner_id()
+    issued_token: str | None = None
+    if not owner:
+        owner = secrets.token_urlsafe(32)
+        g.pulse_client_cookie = owner
+        issued_token = owner
+    job = DownloadJob(job_id=job_id, mode=mode, status="queued", detail="Queued", owner_id=owner)
     with JOBS_LOCK:
         JOBS[job_id] = job
         persist_job(job)
 
     queued = False
     try:
-        queued = enqueue_download_job(job_id, mode, url, selector, label, cookies_file, proxy_url)
+        queued = enqueue_download_job(
+            job_id, mode, url, selector, label, cookies_file, proxy_url, owner_id=owner
+        )
     except Exception as exc:
         LOGGER.warning("redis_enqueue_failed request_id=%s error=%s", _request_id(), str(exc))
         queued = False
@@ -4006,38 +4273,47 @@ def start_download() -> Response:
         update_job(job_id, status="queued", detail=f"Queued in Redis ({REDIS_QUEUE_NAME})")
 
     LOGGER.info("job_created request_id=%s job_id=%s mode=%s", _request_id(), job_id, mode)
-    return jsonify({"job_id": job_id, "request_id": _request_id(), "queued_backend": "redis" if queued else "local"})
+    body: dict = {"job_id": job_id}
+    if issued_token:
+        body["client_token"] = issued_token
+    if _verbose_api():
+        body["queued_backend"] = "redis" if queued else "local"
+    return jsonify(_with_optional_request_id(body))
 
 
 @APP.route("/download-status/<job_id>", methods=["GET"])
 def download_status(job_id: str) -> Response:
+    owner = _request_owner_id()
     with JOBS_LOCK:
         job = JOBS.get(job_id)
     if not job:
         job = load_job_from_db(job_id)
         if not job:
             return _json_error("Job not found", 404)
-    if job:
-        payload = {
-            "job_id": job.job_id,
-            "mode": job.mode,
-            "status": job.status,
-            "progress_percent": job.progress_percent,
-            "speed_text": job.speed_text,
-            "eta_text": job.eta_text,
-            "detail": job.detail,
-            "error": job.error,
-            "retry_count": job.retry_count,
-            "request_id": _request_id(),
-        }
-    return jsonify(payload)
+    if not _job_accessible_by_requester(job, owner):
+        return _json_error("Job not found", 404)
+    payload = {
+        "job_id": job.job_id,
+        "mode": job.mode,
+        "status": job.status,
+        "progress_percent": job.progress_percent,
+        "speed_text": job.speed_text,
+        "eta_text": job.eta_text,
+        "detail": job.detail,
+        "error": job.error,
+        "retry_count": job.retry_count,
+    }
+    return jsonify(_with_optional_request_id(payload))
 
 
 @APP.route("/active-jobs", methods=["GET"])
 def active_jobs() -> Response:
+    owner = _request_owner_id()
+    if not owner:
+        return jsonify(_with_optional_request_id({"jobs": []}))
     statuses = {"queued", "downloading", "processing", "retrying", "completed"}
     rows = []
-    for job in list_recent_jobs(limit=25):
+    for job in list_recent_jobs_for_owner(owner, 25):
         if job.status not in statuses:
             continue
         if job.status == "completed":
@@ -4058,7 +4334,7 @@ def active_jobs() -> Response:
                 "created_at": job.created_at,
             }
         )
-    return jsonify({"jobs": rows, "request_id": _request_id()})
+    return jsonify(_with_optional_request_id({"jobs": rows}))
 
 
 @APP.route("/cancel-download", methods=["POST"])
@@ -4076,6 +4352,9 @@ def cancel_download() -> Response:
     
     if not job:
         return _json_error("Job not found", 404)
+
+    if not _job_accessible_by_requester(job, _request_owner_id()):
+        return _json_error("Job not found", 404)
     
     # Mark job as cancelled
     if job.status in ("queued", "downloading"):
@@ -4083,16 +4362,39 @@ def cancel_download() -> Response:
         job.error = "Download cancelled by user"
         update_job(job_id, status="cancelled", error="Download cancelled by user")
     
-    return jsonify({"job_id": job_id, "status": "cancelled", "request_id": _request_id()})
+    return jsonify(_with_optional_request_id({"job_id": job_id, "status": "cancelled"}))
+
+
+def _mimetype_for_download(artifact_path: Path, download_name: str) -> str:
+    """Safari/iOS need a real video/* (or zip) type — not application/octet-stream."""
+    ext = (Path(download_name).suffix or artifact_path.suffix or "").lower()
+    by_ext = {
+        ".mp4": "video/mp4",
+        ".mkv": "video/x-matroska",
+        ".webm": "video/webm",
+        ".mov": "video/quicktime",
+        ".m4v": "video/x-m4v",
+        ".zip": "application/zip",
+        ".m4a": "audio/mp4",
+        ".mp3": "audio/mpeg",
+        ".opus": "audio/opus",
+    }
+    if ext in by_ext:
+        return by_ext[ext]
+    guessed, _ = mimetypes.guess_type(download_name or artifact_path.name)
+    return guessed or "application/octet-stream"
 
 
 @APP.route("/download-result/<job_id>", methods=["GET"])
 def download_result(job_id: str) -> Response:
+    owner = _request_owner_id()
     with JOBS_LOCK:
         job = JOBS.get(job_id)
     if not job:
         job = load_job_from_db(job_id)
     if not job:
+        return _json_error("Job not found", 404)
+    if not _job_accessible_by_requester(job, owner):
         return _json_error("Job not found", 404)
     if job.status != "completed" or not job.artifact_path:
         return _json_error("Result not ready", 409)
@@ -4103,7 +4405,14 @@ def download_result(job_id: str) -> Response:
     if not artifact_path.exists() or not artifact_path.is_file():
         return _json_error("Result file missing", 410)
 
-    response = send_file(artifact_path, as_attachment=True, download_name=download_name)
+    mimetype = _mimetype_for_download(artifact_path, download_name)
+    response = send_file(
+        artifact_path,
+        as_attachment=True,
+        download_name=download_name,
+        mimetype=mimetype,
+        max_age=0,
+    )
 
     @response.call_on_close
     def _cleanup() -> None:
