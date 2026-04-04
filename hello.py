@@ -19,6 +19,7 @@ import threading
 import time
 import uuid
 import zipfile
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.error import URLError
@@ -30,6 +31,24 @@ from flask import Flask, Response, g, jsonify, render_template_string, request, 
 from redis import Redis
 from yt_dlp import YoutubeDL
 from yt_dlp.utils import DownloadError, ExtractorError
+
+# Optional fallback tools — imported lazily; missing ones are silently skipped.
+def _gallery_dl_exe() -> str | None:
+    """Path to gallery-dl executable (pip-installed or system)."""
+    return shutil.which("gallery-dl")
+
+def _streamlink_exe() -> str | None:
+    """Path to streamlink executable."""
+    return shutil.which("streamlink")
+
+# Sites where gallery-dl reliably beats yt-dlp for video extraction.
+_GALLERY_DL_PREFERRED = frozenset({
+    "Twitter", "Reddit", "Pinterest", "Tumblr", "Threads",
+})
+# Sites where streamlink is preferred for live content.
+_STREAMLINK_PREFERRED = frozenset({
+    "Twitch", "YouTube", "Kick",
+})
 
 
 APP = Flask(__name__)
@@ -2810,6 +2829,95 @@ def build_options(
     return options
 
 
+def _try_gallery_dl(
+    url: str,
+    output_dir: Path,
+    cookies_file: str | None,
+    proxy_url: str | None,
+    progress_cb: "Callable[[str], None] | None" = None,
+) -> list[Path]:
+    """
+    Attempt to download via gallery-dl as a fallback.
+    Returns list of downloaded media files, empty list if unavailable or failed.
+    """
+    exe = _gallery_dl_exe()
+    if not exe:
+        return []
+    cmd = [
+        exe,
+        "--no-mtime",
+        "--filename", "{filename}.{extension}",
+        "--destination", str(output_dir),
+        "--retries", "5",
+        "--timeout", "30",
+    ]
+    if cookies_file:
+        cmd += ["--cookies", cookies_file]
+    if proxy_url:
+        cmd += ["--proxy", proxy_url]
+    cmd += [url]
+    try:
+        if progress_cb:
+            progress_cb("Trying gallery-dl fallback...")
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+        LOGGER.info("gallery_dl exit=%s stderr=%s", proc.returncode, (proc.stderr or "")[-300:])
+        files = [
+            p for p in output_dir.rglob("*")
+            if p.is_file() and p.suffix.lower() in {
+                ".mp4", ".webm", ".mkv", ".mov", ".m4v", ".gif",
+                ".m4a", ".mp3", ".opus",
+            }
+        ]
+        return files
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        LOGGER.warning("gallery_dl_failed url=%s error=%s", url, str(exc))
+        return []
+
+
+def _try_streamlink(
+    url: str,
+    output_dir: Path,
+    cookies_file: str | None,
+    proxy_url: str | None,
+    progress_cb: "Callable[[str], None] | None" = None,
+) -> Path | None:
+    """
+    Attempt to download a live stream via streamlink.
+    Returns the output file path, or None if unavailable or failed.
+    """
+    exe = _streamlink_exe()
+    if not exe:
+        return None
+    out_path = output_dir / "stream_best.mp4"
+    cmd = [
+        exe,
+        "--output", str(out_path),
+        "--retry-max", "5",
+        "--retry-streams", "3",
+        "--hls-segment-attempts", "5",
+        "--stream-segment-attempts", "5",
+        "--url", url,
+        "best",
+    ]
+    if proxy_url:
+        cmd += ["--https-proxy", proxy_url]
+    try:
+        if progress_cb:
+            progress_cb("Trying streamlink fallback (live stream)...")
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        LOGGER.info("streamlink exit=%s stderr=%s", proc.returncode, (proc.stderr or "")[-300:])
+        if out_path.is_file() and out_path.stat().st_size > 0:
+            return out_path
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        LOGGER.warning("streamlink_failed url=%s error=%s", url, str(exc))
+    return None
+
+
 def _cleanup_path(path: Path) -> None:
     try:
         if path.is_dir():
@@ -3861,17 +3969,58 @@ def run_single_job(
             )
         else:
             selectors = _selector_chain(selector, label)
-            info = _download_with_selector_chain(
-                normalized=normalized,
-                output_template=output_template,
-                cookies_file=cookies_file,
-                proxy_url=proxy_url,
-                playlist_mode=False,
-                selectors=selectors,
-                progress_hook=progress_hook,
-                job_id=job_id,
-                retry_detail="Selected format unavailable. Retrying with alternative quality...",
-            )
+            ytdlp_exc: Exception | None = None
+            info: dict | None = None
+            try:
+                info = _download_with_selector_chain(
+                    normalized=normalized,
+                    output_template=output_template,
+                    cookies_file=cookies_file,
+                    proxy_url=proxy_url,
+                    playlist_mode=False,
+                    selectors=selectors,
+                    progress_hook=progress_hook,
+                    job_id=job_id,
+                    retry_detail="Selected format unavailable. Retrying with alternative quality...",
+                )
+            except Exception as e:
+                ytdlp_exc = e
+
+            # --- gallery-dl fallback for social/gallery platforms ---
+            if ytdlp_exc is not None and platform in _GALLERY_DL_PREFERRED:
+                ensure_job_not_cancelled(job_id)
+                LOGGER.info("gallery_dl_fallback_attempt job_id=%s url=%s", job_id, normalized)
+                gdl_files = _try_gallery_dl(
+                    url=normalized,
+                    output_dir=temp_dir,
+                    cookies_file=cookies_file,
+                    proxy_url=proxy_url,
+                    progress_cb=lambda msg: update_job(job_id, detail=msg, status="retrying"),
+                )
+                if gdl_files:
+                    files = gdl_files
+                    files = _merge_split_streams_if_needed(temp_dir, files)
+                    ensure_job_not_cancelled(job_id)
+                    final_file = _resolve_output_video_file(None, files)
+                    final_file = _prefer_mp4_output(final_file, temp_dir)
+                    safe_label = sanitize_name(label or "download")
+                    ext = final_file.suffix or ".mp4"
+                    download_name = f"{safe_label}{ext}"
+                    update_job(
+                        job_id,
+                        status="completed",
+                        progress_percent=100.0,
+                        speed_text="0 B/s",
+                        eta_text="00:00",
+                        detail="Ready for browser download",
+                        artifact_path=str(final_file),
+                        download_name=download_name,
+                    )
+                    return
+                raise ytdlp_exc
+
+            if ytdlp_exc is not None:
+                raise ytdlp_exc
 
         files = _post_download_files(temp_dir)
         files = _merge_split_streams_if_needed(temp_dir, files)
@@ -4101,7 +4250,22 @@ def run_direct_job(
             else:
                 raise
 
+        # --- streamlink fallback for live streams ---
         files = _post_download_files(temp_dir)
+        if not files:
+            detected = platform_name(normalized)
+            if detected in _STREAMLINK_PREFERRED or not detected:
+                ensure_job_not_cancelled(job_id)
+                sl_file = _try_streamlink(
+                    url=normalized,
+                    output_dir=temp_dir,
+                    cookies_file=cookies_file,
+                    proxy_url=proxy_url,
+                    progress_cb=lambda msg: update_job(job_id, detail=msg, status="retrying"),
+                )
+                if sl_file:
+                    files = [sl_file]
+
         files = _merge_split_streams_if_needed(temp_dir, files)
         ensure_job_not_cancelled(job_id)
         final_file = _resolve_output_video_file(info, files)
