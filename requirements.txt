@@ -3,9 +3,18 @@ flask
 gunicorn
 imageio-ffmpeg
 redis
+
+# Downloader — keep updated: pip install -U yt-dlp
 yt-dlp>=2025.3.31
+
+# Fallback downloaders (optional but improve coverage for edge cases)
+# gallery-dl: better for Twitter/X, Reddit, Pinterest, Instagram media galleries
 gallery-dl>=1.28.0
+# streamlink: better for live streams (Twitch, YouTube Live, Kick)
 streamlink>=7.0.0
+
+# Strongly recommended for yt-dlp (wider site support: crypto, Brotli, websockets, tags)
+# See: https://github.com/yt-dlp/yt-dlp/wiki/Dependencies
 pycryptodomex>=3.20.0
 brotli>=1.1.0
 websockets>=12.0
