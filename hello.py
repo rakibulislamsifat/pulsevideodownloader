@@ -1254,7 +1254,7 @@ HTML_TEMPLATE = """
     <footer class="app-footer">
       For personal / permitted content only. Vuleo Ulta palta download korben na, ami kintu sob dekhtesi
       <br>
-      Developer name: Rakibul Islam Sifat
+      Developed By Rakibul Islam Sifat
       <br>
       GitHub: <a class="link-download" href="https://github.com/rakib-007" target="_blank" rel="noopener noreferrer">github.com/rakib-007</a>
     </footer>
