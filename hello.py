@@ -406,10 +406,29 @@ def handle_api_error(exc: APIError) -> tuple[Response, int]:
     return _json_error(exc.message, exc.status_code, code=exc.code)
 
 
+@APP.errorhandler(404)
+def handle_not_found(exc: Exception) -> tuple[Response, int]:
+    return _json_error("Not found", 404, code="not_found")
+
+
+@APP.errorhandler(405)
+def handle_method_not_allowed(exc: Exception) -> tuple[Response, int]:
+    return _json_error("Method not allowed", 405, code="method_not_allowed")
+
+
 @APP.errorhandler(Exception)
 def handle_unexpected_error(exc: Exception) -> tuple[Response, int]:
+    # Let HTTP exceptions (404, 405, etc.) pass through to their own handlers
+    from werkzeug.exceptions import HTTPException
+    if isinstance(exc, HTTPException):
+        return _json_error(exc.description or exc.name, exc.code or 500, code="http_error")
     LOGGER.exception("unhandled_exception request_id=%s", _request_id())
     return _json_error("Internal server error", 500, code="internal_error")
+
+
+@APP.route("/favicon.ico")
+def favicon() -> tuple[Response, int]:
+    return _json_error("Not found", 404, code="not_found")
 
 
 def _expect_json_payload() -> dict:
@@ -2995,6 +3014,93 @@ def _try_streamlink(
     return None
 
 
+def _try_ffmpeg_direct_download(
+    url: str,
+    output_dir: Path,
+    proxy_url: str | None,
+    progress_cb: "Callable[[str], None] | None" = None,
+) -> Path | None:
+    """
+    Last-resort download using ffmpeg directly.
+    Handles HLS (.m3u8), DASH (.mpd), RTMP, raw .mp4/.ts/.webm links,
+    and any other URL that ffmpeg's libavformat can open — even when
+    yt-dlp and streamlink both fail to extract the video.
+    """
+    ffmpeg_exe = resolve_ffmpeg_location()
+    if not ffmpeg_exe:
+        return None
+
+    if progress_cb:
+        progress_cb("Trying direct stream fetch via ffmpeg (HLS/DASH/raw)...")
+
+    out_path = output_dir / "ffmpeg_direct.mp4"
+    cmd = [ffmpeg_exe, "-y"]
+
+    if proxy_url:
+        cmd += ["-http_proxy", proxy_url]
+
+    cmd += [
+        # Reconnect on drop — essential for HLS/DASH
+        "-reconnect", "1",
+        "-reconnect_streamed", "1",
+        "-reconnect_on_network_error", "1",
+        "-reconnect_delay_max", "10",
+        # Spoof a mobile browser so servers don't block ffmpeg's default UA
+        "-user_agent", _UA_MOBILE,
+        "-headers", f"Accept: */*\r\nOrigin: {url.split('/')[0]}//{url.split('/')[2] if '//' in url else ''}\r\nReferer: {url}\r\n",
+        "-i", url,
+        # Copy streams when possible; fall back to re-encode
+        "-c:v", "copy",
+        "-c:a", "aac",
+        "-b:a", "192k",
+        # Ensure the MP4 moov atom is at the front for streaming playback
+        "-movflags", "+faststart",
+        str(out_path),
+    ]
+    try:
+        LOGGER.info("ffmpeg_direct_download_start url=%s", url)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
+        if proc.returncode == 0 and out_path.is_file() and out_path.stat().st_size > 1024:
+            LOGGER.info("ffmpeg_direct_download_success url=%s size=%d", url, out_path.stat().st_size)
+            return out_path
+        # If copy codec fails (codec mismatch), retry with re-encode
+        if out_path.exists():
+            out_path.unlink(missing_ok=True)
+        LOGGER.warning(
+            "ffmpeg_direct_copy_failed code=%s stderr=%s — retrying with re-encode",
+            proc.returncode,
+            (proc.stderr or "")[-600:],
+        )
+        out_reencode = output_dir / "ffmpeg_direct_reencode.mp4"
+        cmd_reencode = [ffmpeg_exe, "-y"]
+        if proxy_url:
+            cmd_reencode += ["-http_proxy", proxy_url]
+        cmd_reencode += [
+            "-reconnect", "1",
+            "-reconnect_streamed", "1",
+            "-reconnect_on_network_error", "1",
+            "-reconnect_delay_max", "10",
+            "-user_agent", _UA_MOBILE,
+            "-headers", f"Accept: */*\r\nReferer: {url}\r\n",
+            "-i", url,
+            "-c:v", "libx264",
+            "-preset", "fast",
+            "-crf", "23",
+            "-c:a", "aac",
+            "-b:a", "192k",
+            "-movflags", "+faststart",
+            str(out_reencode),
+        ]
+        proc2 = subprocess.run(cmd_reencode, capture_output=True, text=True, timeout=3600)
+        if proc2.returncode == 0 and out_reencode.is_file() and out_reencode.stat().st_size > 1024:
+            LOGGER.info("ffmpeg_direct_reencode_success url=%s size=%d", url, out_reencode.stat().st_size)
+            return out_reencode
+        LOGGER.warning("ffmpeg_direct_reencode_failed code=%s stderr=%s", proc2.returncode, (proc2.stderr or "")[-600:])
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        LOGGER.warning("ffmpeg_direct_exception url=%s error=%s", url, str(exc))
+    return None
+
+
 def _cleanup_path(path: Path) -> None:
     try:
         if path.is_dir():
@@ -3006,21 +3112,35 @@ def _cleanup_path(path: Path) -> None:
 
 
 def _post_download_files(base_dir: Path) -> list[Path]:
-    valid_ext = {".mp4", ".mkv", ".webm", ".mov", ".m4a", ".mp3", ".opus", ".m4v"}
+    valid_ext = {
+        # Common video containers
+        ".mp4", ".mkv", ".webm", ".mov", ".m4v", ".flv", ".avi",
+        ".ts", ".mts", ".m2ts",  # MPEG transport streams (HLS segments merged)
+        ".3gp", ".3g2",          # Mobile video
+        ".wmv", ".asf",          # Windows Media
+        ".ogg", ".ogv",          # Ogg video
+        # Audio (for audio-only downloads)
+        ".m4a", ".mp3", ".opus", ".aac", ".wav", ".ogg", ".flac",
+    }
+    skip_suffixes = {".part", ".ytdl", ".json", ".description", ".annotations", ".thumbnail"}
     files: list[Path] = []
     for path in base_dir.rglob("*"):
         if not path.is_file():
             continue
-        if path.suffix.lower() == ".part":
+        suf = path.suffix.lower()
+        if suf in skip_suffixes:
             continue
-        if path.suffix.lower() in valid_ext:
+        if suf in valid_ext:
             files.append(path)
     files.sort(key=lambda p: p.stat().st_mtime)
     return files
 
 
-_VIDEO_ARTIFACT_EXT = frozenset({".mp4", ".mkv", ".webm", ".mov", ".m4v", ".flv", ".avi"})
-_AUDIO_ARTIFACT_EXT = frozenset({".m4a", ".mp3", ".opus", ".ogg", ".aac", ".wav"})
+_VIDEO_ARTIFACT_EXT = frozenset({
+    ".mp4", ".mkv", ".webm", ".mov", ".m4v", ".flv", ".avi",
+    ".ts", ".mts", ".m2ts", ".3gp", ".3g2", ".wmv", ".asf", ".ogv",
+})
+_AUDIO_ARTIFACT_EXT = frozenset({".m4a", ".mp3", ".opus", ".ogg", ".aac", ".wav", ".flac"})
 
 
 def _path_if_file(value: str | os.PathLike[str] | None) -> Path | None:
@@ -3798,23 +3918,173 @@ def extract_quality_options(url: str, cookies_file: str | None = None, proxy_url
     return {"url": normalized, "platform": platform, "title": title, "qualities": qualities}
 
 
+# Sentinel selector value that tells run_direct_job to skip yt-dlp and use ffmpeg directly.
+_FFPROBE_DIRECT_SELECTOR = "__ffprobe_direct__"
+
+
+def _ffprobe_url_streams(
+    url: str,
+    proxy_url: str | None = None,
+    timeout: int = 20,
+) -> dict | None:
+    """
+    Probe a URL with ffprobe to detect media streams before attempting download.
+    Works for: HLS (.m3u8), DASH (.mpd), raw MP4/TS/WebM, RTMP, HTTP progressive.
+    Returns parsed JSON with 'streams' and 'format' keys, or None if not a media URL.
+    """
+    probe = _ffprobe_exe()
+    if not probe:
+        return None
+    cmd = [
+        probe,
+        "-v", "quiet",
+        "-print_format", "json",
+        "-show_streams",
+        "-show_format",
+        "-user_agent", _UA_MOBILE,
+        "-headers", "Accept: */*\r\n",
+    ]
+    if proxy_url:
+        cmd += ["-http_proxy", proxy_url]
+    cmd.append(url)
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        if r.returncode == 0 and r.stdout.strip():
+            data = json.loads(r.stdout)
+            streams = data.get("streams") or []
+            has_video = any(s.get("codec_type") == "video" for s in streams)
+            has_audio = any(s.get("codec_type") == "audio" for s in streams)
+            if has_video or has_audio:
+                LOGGER.info("ffprobe_probe_success url=%s streams=%d", url, len(streams))
+                return data
+    except (OSError, subprocess.SubprocessError, ValueError, json.JSONDecodeError) as exc:
+        LOGGER.debug("ffprobe_url_probe_failed url=%s error=%s", url, str(exc))
+    return None
+
+
+def _ffprobe_streams_to_quality_rows(probe_info: dict) -> list[dict]:
+    """
+    Convert ffprobe stream/format data into quality-row dicts for the Direct tab UI.
+    Each row carries selector=_FFPROBE_DIRECT_SELECTOR so run_direct_job uses ffmpeg.
+    """
+    streams = probe_info.get("streams") or []
+    fmt = probe_info.get("format") or {}
+
+    duration_raw = fmt.get("duration")
+    duration = float(duration_raw) if duration_raw else None
+
+    video_streams = [s for s in streams if s.get("codec_type") == "video"]
+    audio_streams = [s for s in streams if s.get("codec_type") == "audio"]
+
+    if not video_streams and not audio_streams:
+        return []
+
+    def _fps_label(stream: dict) -> str:
+        for key in ("r_frame_rate", "avg_frame_rate"):
+            raw = stream.get(key, "")
+            if raw and "/" in raw:
+                try:
+                    num, den = raw.split("/")
+                    val = round(float(num) / float(den))
+                    if val > 0:
+                        return f" {val}fps"
+                except (ValueError, ZeroDivisionError):
+                    pass
+        return ""
+
+    def _duration_label(sec: float | None) -> str:
+        if not sec:
+            return ""
+        m, s = divmod(int(sec), 60)
+        h, m = divmod(m, 60)
+        return f" [{h}:{m:02d}:{s:02d}]" if h else f" [{m}:{s:02d}]"
+
+    def _row_size(bitrate_raw: str | int | None) -> int | None:
+        br = int(bitrate_raw) if bitrate_raw else int(fmt.get("bit_rate") or 0)
+        return int(br / 8.0 * duration) if br and duration else None
+
+    rows = []
+    for vs in video_streams:
+        h = vs.get("height") or 0
+        w = vs.get("width") or 0
+        vcodec = vs.get("codec_name", "")
+        has_audio = bool(audio_streams)
+
+        res = f"{h}p" if h else (f"{w}×?" if w else "Video")
+        codec_part = f" ({vcodec}{_fps_label(vs)})" if vcodec else ""
+        audio_part = " + Audio" if has_audio else " (no audio — audio-only stream will be separate)"
+        dur_part = _duration_label(duration)
+
+        size_bytes = _row_size(vs.get("bit_rate"))
+        rows.append({
+            "label": f"{res}{codec_part}{audio_part}{dur_part}",
+            "selector": _FFPROBE_DIRECT_SELECTOR,
+            "size_bytes": size_bytes,
+            "size_text": format_size(size_bytes),
+        })
+
+    # Audio-only fallback when there are no video streams at all
+    if not video_streams and audio_streams:
+        for astream in audio_streams:
+            codec = astream.get("codec_name", "audio")
+            size_bytes = _row_size(astream.get("bit_rate"))
+            rows.append({
+                "label": f"Audio ({codec}){_duration_label(duration)}",
+                "selector": _FFPROBE_DIRECT_SELECTOR,
+                "size_bytes": size_bytes,
+                "size_text": format_size(size_bytes),
+            })
+
+    return rows
+
+
 def extract_direct_quality_options(url: str, cookies_file: str | None = None, proxy_url: str | None = None) -> dict:
     normalized = ensure_http_url(url)
     cookies_file = _resolve_cookie_file(cookies_file)
     detected_platform = platform_name(normalized)
-    info_opts = _make_base_probe_opts(detected_platform, cookies_file, proxy_url)
 
+    # ── Step 1: ffprobe direct probe ────────────────────────────────────────
+    # Fastest path for raw HLS/DASH/MP4 URLs.  ffprobe opens the stream,
+    # reads actual codecs/fps/resolution/duration before any download starts,
+    # and the quality rows get the special _FFPROBE_DIRECT_SELECTOR so
+    # run_direct_job skips yt-dlp entirely and uses ffmpeg.
+    probe_info = _ffprobe_url_streams(normalized, proxy_url=proxy_url, timeout=20)
+    if probe_info:
+        rows = _ffprobe_streams_to_quality_rows(probe_info)
+        if rows:
+            fmt = probe_info.get("format") or {}
+            fmt_name = (fmt.get("format_long_name") or fmt.get("format_name") or "").split(",")[0].strip()
+            title = (fmt.get("tags") or {}).get("title") or "Direct stream"
+            note = f"Detected via ffprobe — {fmt_name}" if fmt_name else "Detected via ffprobe"
+            return {
+                "url": normalized,
+                "title": title,
+                "warning": note,
+                "source": "ffprobe",
+                "qualities": rows,
+            }
+
+    # ── Step 2: yt-dlp info extraction ──────────────────────────────────────
+    info_opts = _make_base_probe_opts(detected_platform, cookies_file, proxy_url)
+    ytdlp_warning: str | None = None
     try:
         info = _extract_info_with_profiles(normalized, info_opts, download=False)
     except Exception as exc:
-        # Return a safe best-only row so users can still try download even if metadata probing fails.
+        ytdlp_warning = _friendly_extract_error(exc)
+        LOGGER.warning("direct_quality_probe_failed url=%s error=%s", normalized, ytdlp_warning)
+        # Even though quality listing failed, the download stages (yt-dlp + ffmpeg fallback)
+        # may still succeed — so always return an auto-mode row so the user can try.
         return {
             "url": normalized,
-            "title": "Unknown title",
-            "warning": _friendly_extract_error(exc),
+            "title": "Video detected — quality list unavailable",
+            "warning": (
+                f"{ytdlp_warning} | "
+                "Qualities could not be listed — use 'Best available' and the system will "
+                "try multiple methods including direct stream conversion."
+            ),
             "qualities": [
                 {
-                    "label": "Best available (auto)",
+                    "label": "Best available (auto — will convert if needed)",
                     "selector": DEFAULT_VIDEO_FORMAT,
                     "size_bytes": None,
                     "size_text": "Unknown",
@@ -3831,7 +4101,6 @@ def extract_direct_quality_options(url: str, cookies_file: str | None = None, pr
         qualities = _build_fallback_quality_rows(formats, duration)
 
     if not qualities:
-        # Final fallback: always provide an automatic best selector.
         qualities = [
             {
                 "label": "Best available (auto)",
@@ -4316,70 +4585,178 @@ def run_direct_job(
         output_template = str(temp_dir / safe_output_template())
         ensure_job_not_cancelled(job_id)
         selectors = _selector_chain(chosen_selector, label)
+        info: dict | None = None
+        stage_errors: list[str] = []   # collects per-stage failure reasons for final error
 
-        try:
-            info = _download_with_selector_chain(
-                normalized=normalized,
-                output_template=output_template,
-                cookies_file=cookies_file,
-                proxy_url=proxy_url,
-                playlist_mode=False,
-                selectors=selectors,
-                progress_hook=progress_hook,
-                job_id=job_id,
-                retry_detail="Selected format unavailable. Retrying with alternative quality...",
+        # ══════════════════════════════════════════════════════════════════════
+        # Stage 0 — ffprobe fast path (for quality rows detected via ffprobe)
+        # When the user clicked "Download" on a quality that was detected by
+        # ffprobe (selector == _FFPROBE_DIRECT_SELECTOR), we skip yt-dlp
+        # entirely because we already know ffmpeg can open this URL.
+        # ══════════════════════════════════════════════════════════════════════
+        if chosen_selector == _FFPROBE_DIRECT_SELECTOR:
+            update_job(
+                job_id,
+                status="downloading",
+                detail="Stream detected — downloading and converting via ffmpeg...",
+                speed_text="0 B/s",
+                eta_text="--",
             )
-        except Exception as first_exc:
-            first_msg = str(first_exc).lower()
-            if any(token in first_msg for token in ("10054", "handshake", "timed out", "forcibly closed")):
-                LOGGER.warning(
-                    "direct_retry request_id=%s job_id=%s reason=%s",
-                    _request_id(),
-                    job_id,
-                    str(first_exc),
+            ff_file = _try_ffmpeg_direct_download(
+                url=normalized,
+                output_dir=temp_dir,
+                proxy_url=proxy_url,
+                progress_cb=lambda msg: update_job(job_id, detail=msg, status="downloading"),
+            )
+            files = [ff_file] if ff_file else []
+            if not files:
+                stage_errors.append("Stage 0 (ffmpeg direct): ffmpeg could not convert the stream")
+        else:
+            # ── Stage 1: yt-dlp selector chain ──────────────────────────────
+            try:
+                info = _download_with_selector_chain(
+                    normalized=normalized,
+                    output_template=output_template,
+                    cookies_file=cookies_file,
+                    proxy_url=proxy_url,
+                    playlist_mode=False,
+                    selectors=selectors,
+                    progress_hook=progress_hook,
+                    job_id=job_id,
+                    retry_detail="Selected format unavailable. Retrying with alternative quality...",
                 )
+            except Exception as stage1_exc:
+                stage_errors.append(f"yt-dlp: {_clean_error_msg(stage1_exc)}")
+                LOGGER.warning("direct_stage1_failed job_id=%s error=%s", job_id, str(stage1_exc))
+
+                # ── Stage 2: yt-dlp no-check-formats ────────────────────────
+                # Bypasses yt-dlp format pre-validation. Useful when yt-dlp
+                # wrongly marks formats unavailable (geo-shifted CDNs, soft paywalls).
+                ensure_job_not_cancelled(job_id)
+                try:
+                    update_job(
+                        job_id,
+                        status="retrying",
+                        detail="[2/5] Retrying without format validation...",
+                        speed_text="0 B/s",
+                        eta_text="--",
+                        retry_count=1,
+                    )
+                    no_check_opts = build_options(
+                        output_template,
+                        cookies_file,
+                        proxy_url,
+                        playlist_mode=False,
+                        selector="best",
+                        progress_hook=progress_hook,
+                    )
+                    no_check_opts["check_formats"] = False
+                    no_check_opts["ignore_no_formats_error"] = True
+                    no_check_opts["nocheckcertificate"] = True
+                    with YoutubeDL(no_check_opts) as ydl:
+                        info = ydl.extract_info(normalized, download=True)
+                except Exception as stage2_exc:
+                    stage_errors.append(f"yt-dlp (no-check): {_clean_error_msg(stage2_exc)}")
+                    LOGGER.warning("direct_stage2_failed job_id=%s error=%s", job_id, str(stage2_exc))
+
+                    # ── Stage 3: yt-dlp generic HTML scraper ────────────────
+                    # Forces yt-dlp to scan page HTML for <video> tags,
+                    # og:video meta, embedded m3u8, JS player sources, etc.
+                    ensure_job_not_cancelled(job_id)
+                    try:
+                        update_job(
+                            job_id,
+                            status="retrying",
+                            detail="[3/5] Scanning page HTML for embedded video source...",
+                            speed_text="0 B/s",
+                            eta_text="--",
+                            retry_count=2,
+                        )
+                        compat_selector = selectors[-1] if selectors else DEFAULT_VIDEO_FORMAT
+                        generic_opts = build_options(
+                            output_template,
+                            cookies_file,
+                            proxy_url,
+                            playlist_mode=False,
+                            selector=compat_selector,
+                            progress_hook=progress_hook,
+                        )
+                        generic_opts["force_generic_extractor"] = True
+                        generic_opts["nocheckcertificate"] = True
+                        generic_opts["ignore_no_formats_error"] = True
+                        generic_opts["socket_timeout"] = 90
+                        generic_opts["concurrent_fragment_downloads"] = 1
+                        generic_opts["http_chunk_size"] = 0
+                        generic_opts["http_headers"] = _make_probe_headers(mobile=True)
+                        with YoutubeDL(generic_opts) as ydl:
+                            info = ydl.extract_info(normalized, download=True)
+                    except Exception as stage3_exc:
+                        stage_errors.append(f"yt-dlp (generic): {_clean_error_msg(stage3_exc)}")
+                        LOGGER.warning("direct_stage3_failed job_id=%s error=%s", job_id, str(stage3_exc))
+                        # Stages 4 & 5 run below regardless — let file-check decide
+
+            files = _post_download_files(temp_dir)
+
+            # ── Stage 4: ffmpeg direct download ─────────────────────────────
+            # Handles HLS (.m3u8), DASH (.mpd), raw MP4/TS/WebM URLs, RTMP,
+            # and anything libavformat can open — even when yt-dlp cannot.
+            if not files:
+                ensure_job_not_cancelled(job_id)
                 update_job(
                     job_id,
                     status="retrying",
-                    detail="Connection reset detected. Retrying with compatibility mode...",
+                    detail="[4/5] Attempting direct stream fetch via ffmpeg (HLS/DASH/raw)...",
                     speed_text="0 B/s",
                     eta_text="--",
-                    retry_count=1,
+                    retry_count=3,
                 )
-                compatibility_selector = selectors[-1] if selectors else DEFAULT_VIDEO_FORMAT
-                fallback = build_options(
-                    output_template,
-                    cookies_file,
-                    proxy_url,
-                    playlist_mode=False,
-                    selector=compatibility_selector,
-                    progress_hook=progress_hook,
-                )
-                fallback["force_generic_extractor"] = True
-                fallback["nocheckcertificate"] = True
-                fallback["socket_timeout"] = 90
-                fallback["concurrent_fragment_downloads"] = 1
-                fallback["http_chunk_size"] = 0
-                with YoutubeDL(fallback) as ydl:
-                    info = ydl.extract_info(normalized, download=True)
-            else:
-                raise
-
-        # --- streamlink fallback for live streams ---
-        files = _post_download_files(temp_dir)
-        if not files:
-            detected = platform_name(normalized)
-            if detected in _STREAMLINK_PREFERRED or not detected:
-                ensure_job_not_cancelled(job_id)
-                sl_file = _try_streamlink(
+                ff_file = _try_ffmpeg_direct_download(
                     url=normalized,
                     output_dir=temp_dir,
-                    cookies_file=cookies_file,
                     proxy_url=proxy_url,
                     progress_cb=lambda msg: update_job(job_id, detail=msg, status="retrying"),
                 )
-                if sl_file:
-                    files = [sl_file]
+                if ff_file:
+                    files = [ff_file]
+                else:
+                    stage_errors.append("ffmpeg direct: could not open URL as media stream")
+
+            # ── Stage 5: streamlink fallback for live streams ────────────────
+            if not files:
+                detected = platform_name(normalized)
+                if detected in _STREAMLINK_PREFERRED or not detected:
+                    ensure_job_not_cancelled(job_id)
+                    update_job(
+                        job_id,
+                        status="retrying",
+                        detail="[5/5] Trying streamlink (live stream fallback)...",
+                        speed_text="0 B/s",
+                        eta_text="--",
+                        retry_count=4,
+                    )
+                    sl_file = _try_streamlink(
+                        url=normalized,
+                        output_dir=temp_dir,
+                        cookies_file=cookies_file,
+                        proxy_url=proxy_url,
+                        progress_cb=lambda msg: update_job(job_id, detail=msg, status="retrying"),
+                    )
+                    if sl_file:
+                        files = [sl_file]
+                    else:
+                        stage_errors.append("streamlink: could not open as live stream")
+
+        # ── Final gate: collect all output files then raise if still nothing ───
+        # Re-scan disk so files produced inside the if/else block are captured.
+        files = _post_download_files(temp_dir) or files
+        if not files:
+            details = " → ".join(stage_errors) if stage_errors else "All download methods exhausted"
+            raise RuntimeError(
+                f"Could not download video after trying all methods. "
+                f"Tried: {details}. "
+                f"If the video is visible in a browser, try copying the direct .m3u8 or .mp4 URL "
+                f"from the browser's Network tab and paste it here instead."
+            )
 
         files = _merge_split_streams_if_needed(temp_dir, files)
         ensure_job_not_cancelled(job_id)
