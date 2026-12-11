@@ -11,7 +11,7 @@ pycryptodomex==3.24.2
 brotli==1.2.1
 websockets==17.4
 mutagen==1.47.0
-certifi==2026.7.22
+certifi>=2026.10.19
 
 # NOTE: imageio-ffmpeg intentionally dropped — the Docker image installs
 # system ffmpeg/ffprobe. For local (non-Docker) runs, install ffmpeg via
