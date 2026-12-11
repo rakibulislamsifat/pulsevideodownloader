@@ -1,14 +1,15 @@
 services:
   - type: web
     name: pulsevideodownloader
-    env: python
+    env: docker
     plan: free
-    buildCommand: apt-get update && apt-get install -y ffmpeg && pip install -r requirements.txt
-    startCommand: gunicorn "hello:APP" --bind 0.0.0.0:$PORT --workers 2 --threads 8 --worker-class gthread --timeout 600
+    region: singapore
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    # Dockerfile CMD already runs gunicorn 1 worker / 4 gthreads on $PORT.
+    healthCheckPath: /health
     autoDeploy: true
     envVars:
-      - key: PYTHON_VERSION
-        value: 3.11.9
       - key: PULSEDROP_COOKIES_TXT
         sync: false
       - key: PULSEDROP_COOKIES_B64
@@ -19,3 +20,23 @@ services:
         sync: false
       - key: PULSEDROP_PROXY
         sync: false
+      - key: PULSEDROP_ACCESS_PASSWORD
+        sync: false
+      - key: PULSEDROP_MAX_FILE_SIZE_MB
+        value: "700"
+      - key: PULSEDROP_MAX_PLAYLIST_ITEMS
+        value: "20"
+      - key: PULSEDROP_CONCURRENT_FRAGMENTS
+        value: "4"
+      - key: PULSEDROP_RETRIES
+        value: "8"
+      - key: PULSEDROP_FRAGMENT_RETRIES
+        value: "8"
+      - key: PULSEDROP_EXTRACTOR_RETRIES
+        value: "4"
+      - key: PULSEDROP_MAX_CONCURRENT_DOWNLOADS
+        value: "1"
+      - key: PULSEDROP_ARTIFACT_TTL_SECONDS
+        value: "7200"
+      - key: PULSEDROP_RATE_LIMIT_PER_MINUTE
+        value: "30"

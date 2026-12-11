@@ -1,22 +1,21 @@
-# Core app
-flask
-gunicorn
-imageio-ffmpeg
-redis
+# PulseDrop on Render free tier — keep small, pinned versions (see DEPLOY_GUIDE.md).
+Flask==3.1.3
+gunicorn==27.0.1
+redis==8.2.0
 
-# Downloader — keep updated: pip install -U yt-dlp
-yt-dlp>=2025.3.31
+# yt-dlp with default extras (includes the EJS challenge-solver scripts added
+# in current yt-dlp) + recommended optional deps: crypto, Brotli, websockets,
+# mutagen (audio tags), certifi (CA bundle).
+yt-dlp[default]==2026.12.6
+pycryptodomex==3.24.2
+brotli==1.2.1
+websockets==17.4
+mutagen==1.47.0
+certifi==2026.7.22
 
-# Fallback downloaders (optional but improve coverage for edge cases)
-# gallery-dl: better for Twitter/X, Reddit, Pinterest, Instagram media galleries
-gallery-dl>=1.28.0
-# streamlink: better for live streams (Twitch, YouTube Live, Kick)
-streamlink>=7.0.0
-
-# Strongly recommended for yt-dlp (wider site support: crypto, Brotli, websockets, tags)
-# See: https://github.com/yt-dlp/yt-dlp/wiki/Dependencies
-pycryptodomex>=3.20.0
-brotli>=1.1.0
-websockets>=12.0
-mutagen>=1.47.0
-certifi>=2024.2.2
+# NOTE: imageio-ffmpeg intentionally dropped — the Docker image installs
+# system ffmpeg/ffprobe. For local (non-Docker) runs, install ffmpeg via
+# your OS package manager; if absent, yt-dlp merging will be unavailable.
+# gallery-dl/streamlink dropped from the free-tier image to save RAM/disk;
+# the code treats both executables as optional (extras remain available
+# locally if installed).

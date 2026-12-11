@@ -3,6 +3,7 @@ import atexit
 import base64
 import functools
 import hashlib
+import ipaddress
 import importlib.metadata
 import logging
 import json
@@ -11,6 +12,7 @@ import os
 import re
 import secrets
 import shutil
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -24,9 +26,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.error import URLError
 from urllib.parse import parse_qs, parse_qsl, quote, urlencode, urlparse, urlsplit, urlunsplit
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
-import imageio_ffmpeg
+try:
+    import imageio_ffmpeg as _imageio_ffmpeg  # optional local fallback only; Docker installs system ffmpeg
+except Exception:  # pragma: no cover
+    _imageio_ffmpeg = None  # type: ignore[assignment]
 from flask import Flask, Response, g, jsonify, render_template_string, request, send_file
 from redis import Redis
 from yt_dlp import YoutubeDL
@@ -68,6 +73,221 @@ QUALITY_CACHE_TTL_SECONDS = 600.0
 QUALITY_CACHE_MAX_ENTRIES = 200
 QUALITY_CACHE_SCHEMA = "v2"
 REDIS_QUEUE_NAME = os.getenv("PULSEDROP_QUEUE_NAME", "pulsedrop-downloads")
+
+
+def _env_int(name: str, default: int, minimum: int | None = None, maximum: int | None = None) -> int:
+    raw = (os.getenv(name) or "").strip()
+    try:
+        val = int(raw) if raw else int(default)
+    except ValueError:
+        val = int(default)
+    if minimum is not None:
+        val = max(int(minimum), val)
+    if maximum is not None:
+        val = min(int(maximum), val)
+    return val
+
+
+def _env_flag(name: str) -> bool:
+    return (os.getenv(name) or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _max_file_size_bytes() -> int:
+    return _env_int("PULSEDROP_MAX_FILE_SIZE_MB", 700, minimum=1) * 1024 * 1024
+
+
+def _playlist_limit() -> int:
+    return _env_int("PULSEDROP_MAX_PLAYLIST_ITEMS", 20, minimum=1, maximum=500)
+
+
+def _artifact_ttl_seconds() -> float:
+    return float(_env_int("PULSEDROP_ARTIFACT_TTL_SECONDS", 7200, minimum=60))
+
+
+def _max_concurrent_downloads() -> int:
+    return _env_int("PULSEDROP_MAX_CONCURRENT_DOWNLOADS", 1, minimum=1, maximum=4)
+
+
+_DOWNLOAD_SEMAPHORE = threading.BoundedSemaphore(_max_concurrent_downloads())
+
+_METADATA_HOSTS = {"metadata.google.internal", "metadata", "instance-data"}
+_BLOCKED_HOST_SUFFIXES = (".local", ".internal", ".lan", ".home", ".corp", ".intranet")
+
+
+def _is_blocked_ip(ip_str: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return True
+    return bool(
+        ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast
+        or ip.is_reserved or ip.is_unspecified
+    )
+
+
+def assert_public_url(url: str) -> None:
+    """Block SSRF targets: private/loopback/link-local/metadata hosts.
+
+    Set PULSEDROP_ALLOW_PRIVATE_URLS=1 only for trusted local development.
+    Note: this validates the initial host (and short-URL redirect hops we
+    resolve ourselves); yt-dlp/ffmpeg may still follow in-stream redirects,
+    and DNS can be rebound between this check and the fetch (TOCTOU).
+    """
+    if _env_flag("PULSEDROP_ALLOW_PRIVATE_URLS"):
+        return
+    parsed = urlparse(url)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+        raise ValueError("Please provide a valid URL that starts with http:// or https://")
+    host = parsed.hostname.strip().lower().rstrip(".")
+    if host in _METADATA_HOSTS or host.endswith(_BLOCKED_HOST_SUFFIXES):
+        raise ValueError("URL host is not allowed (private or metadata address)")
+    try:
+        ipaddress.ip_address(host)
+        literal = True
+    except ValueError:
+        literal = False
+    if literal:
+        if _is_blocked_ip(host):
+            raise ValueError("URL host is not allowed (private or metadata address)")
+        return
+    port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+    try:
+        infos = socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)
+    except OSError as exc:
+        raise ValueError("Could not resolve URL host") from exc
+    if not infos:
+        raise ValueError("Could not resolve URL host")
+    for info in infos:
+        ip_str = str(info[4][0])
+        if _is_blocked_ip(ip_str):
+            raise ValueError("URL host is not allowed (private or metadata address)")
+
+
+class _SsrfSafeRedirectHandler(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001
+        assert_public_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_RATE_LIMIT_PATHS = {"/qualities", "/direct-qualities", "/playlist-qualities", "/start-download"}
+_MEMORY_RATE_BUCKETS: dict[str, list[float]] = {}
+_MEMORY_RATE_LOCK = threading.Lock()
+
+
+def _maybe_enforce_memory_rate_limit() -> None:
+    """Per-IP in-memory fixed-window limit (works without Redis)."""
+    if (request.path or "") not in _RATE_LIMIT_PATHS:
+        return
+    limit = _env_int("PULSEDROP_RATE_LIMIT_PER_MINUTE", 30, minimum=0)
+    if limit <= 0:
+        return
+    key = f"{_client_ip_for_rate_limit()}:{request.path}"
+    now = time.time()
+    with _MEMORY_RATE_LOCK:
+        bucket = [t for t in _MEMORY_RATE_BUCKETS.get(key, []) if now - t < 60]
+        if len(bucket) >= limit:
+            _MEMORY_RATE_BUCKETS[key] = bucket
+            raise APIError("Too many requests. Please wait a minute and try again.", 429, "rate_limited")
+        bucket.append(now)
+        _MEMORY_RATE_BUCKETS[key] = bucket
+        if len(_MEMORY_RATE_BUCKETS) > 512:  # bound memory: drop emptied buckets
+            for k in [k for k, v in _MEMORY_RATE_BUCKETS.items() if not v or now - max(v) >= 60]:
+                _MEMORY_RATE_BUCKETS.pop(k, None)
+
+
+def _maybe_enforce_access_password() -> None:
+    """Optional shared-password gate (PULSEDROP_ACCESS_PASSWORD). No-op when unset."""
+    expected = (os.getenv("PULSEDROP_ACCESS_PASSWORD") or "").strip()
+    if not expected or (request.path or "") == "/health":
+        return
+    supplied = (
+        (request.headers.get("X-Pulse-Password") or "").strip()
+        or (request.cookies.get("PulseAccess") or "").strip()
+        or ((request.args.get("password") or "").strip() if request.path == "/" else "")
+    )
+    if supplied and secrets.compare_digest(supplied, expected):
+        if request.path == "/" and (request.args.get("password") or "").strip():
+            g.pulse_access_cookie = expected
+        return
+    raise APIError("Access password required", 401, "unauthorized")
+
+
+def _check_artifact_size(path) -> None:
+    try:
+        size = Path(path).stat().st_size
+    except OSError:
+        return
+    limit = _max_file_size_bytes()
+    if size > limit:
+        raise RuntimeError(f"Download exceeds the maximum allowed size ({format_size(limit)}).")
+
+
+def _remove_job_artifacts(artifact_path: str, temp_dir: str) -> None:
+    for raw in (artifact_path, temp_dir):
+        if raw:
+            try:
+                rp = Path(raw)
+                if rp.is_dir():
+                    shutil.rmtree(rp, ignore_errors=True)
+                elif rp.is_file():
+                    rp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def cleanup_expired_artifacts() -> None:
+    """Delete completed artifacts + old job rows past TTL. Never touches active jobs."""
+    ttl = _artifact_ttl_seconds()
+    now = time.time()
+    try:
+        with _db_connect() as conn:
+            rows = conn.execute(
+                "SELECT job_id,status,artifact_path,temp_dir,updated_at FROM jobs "
+                "WHERE status IN ('completed','failed','cancelled')"
+            ).fetchall()
+    except Exception:
+        return
+    for row in rows:
+        try:
+            updated = float(row["updated_at"] or 0)
+        except Exception:
+            continue
+        if now - updated < ttl:
+            continue
+        _remove_job_artifacts(str(row["artifact_path"] or ""), str(row["temp_dir"] or ""))
+        try:
+            with _db_connect() as conn:
+                conn.execute("DELETE FROM jobs WHERE job_id=?", (row["job_id"],))
+        except Exception:
+            pass
+        with JOBS_LOCK:
+            JOBS.pop(str(row["job_id"]), None)
+
+
+def cleanup_stale_on_startup() -> None:
+    """Mark interrupted jobs failed and delete stale pulse_* temp dirs (single-process deploy)."""
+    try:
+        with _db_connect() as conn:
+            conn.execute(
+                "UPDATE jobs SET status='failed', detail='Failed', "
+                "error='Interrupted: server restarted before the download finished.' "
+                "WHERE status IN ('queued','downloading','processing','retrying')"
+            )
+    except Exception:
+        pass
+    tmp_root = Path(tempfile.gettempdir())
+    try:
+        for child in tmp_root.glob("pulse_*_*"):
+            if child.is_dir():
+                shutil.rmtree(child, ignore_errors=True)
+    except OSError:
+        pass
+
+
+def _artifact_cleanup_loop() -> None:
+    while True:
+        time.sleep(300)
+        cleanup_expired_artifacts()
 
 
 def _verbose_api() -> bool:
@@ -323,6 +543,8 @@ def before_request_logging() -> None:
     incoming = request.headers.get("X-Request-ID") or request.headers.get("X-Request-Id")
     g.request_id = (incoming or uuid.uuid4().hex[:12]).strip()
     g.request_start = time.time()
+    _maybe_enforce_access_password()
+    _maybe_enforce_memory_rate_limit()
     _maybe_enforce_redis_rate_limit()
 
 
@@ -367,6 +589,12 @@ def after_request_logging(response: Response) -> Response:
     elapsed_ms = int((time.time() - float(getattr(g, "request_start", time.time()))) * 1000)
     if _verbose_api():
         response.headers["X-Request-ID"] = rid
+    access_cookie = getattr(g, "pulse_access_cookie", None)
+    if isinstance(access_cookie, str) and access_cookie.strip():
+        response.set_cookie(
+            "PulseAccess", access_cookie.strip(), max_age=30 * 24 * 3600,
+            httponly=True, samesite="Lax", secure=bool(request.is_secure), path="/",
+        )
     issued = getattr(g, "pulse_client_cookie", None)
     if isinstance(issued, str) and issued.strip():
         response.set_cookie(
@@ -571,12 +799,10 @@ def _cleanup_cookie_env_file() -> None:
 atexit.register(_cleanup_cookie_env_file)
 
 
-def _resolve_cookie_file(cookies_file: str | None) -> str | None:
-    supplied = (cookies_file or "").strip()
-    if supplied:
-        if not os.path.isfile(supplied):
-            raise ValueError("Cookies file path not found")
-        return supplied
+def _resolve_cookie_file(cookies_file: str | None = None) -> str | None:
+    # Security: never honour a caller-supplied cookies path from the API.
+    # Only server-provided env cookies (or a local cookies.txt next to the
+    # app for local dev) are used.
 
     global _COOKIE_ENV_PATH
     with _COOKIE_ENV_LOCK:
@@ -669,10 +895,9 @@ def _optional_python_extras() -> dict[str, bool]:
     return out
 
 
-def _resolve_proxy_url(user_proxy: str | None) -> str | None:
-    # Priority: user-supplied > environment variable > None
-    if user_proxy and (user_proxy := user_proxy.strip()):
-        return user_proxy
+def _resolve_proxy_url(user_proxy: str | None = None) -> str | None:
+    # Security: user-supplied proxies from API payloads are ignored.
+    _ = user_proxy
     env_proxy = (os.getenv("PULSEDROP_PROXY") or "").strip()
     if env_proxy:
         return env_proxy
@@ -680,6 +905,9 @@ def _resolve_proxy_url(user_proxy: str | None) -> str | None:
 
 
 init_db()
+cleanup_stale_on_startup()
+cleanup_expired_artifacts()
+threading.Thread(target=_artifact_cleanup_loop, daemon=True).start()
 
 
 HTML_TEMPLATE = """
@@ -2230,12 +2458,13 @@ def resolve_ffmpeg_location() -> str | None:
     system_ffmpeg = shutil.which("ffmpeg")
     if system_ffmpeg:
         candidates.append(system_ffmpeg)
-    try:
-        bundled = imageio_ffmpeg.get_ffmpeg_exe()
-        if bundled:
-            candidates.append(bundled)
-    except Exception:
-        pass
+    if _imageio_ffmpeg is not None:
+        try:
+            bundled = _imageio_ffmpeg.get_ffmpeg_exe()
+            if bundled:
+                candidates.append(bundled)
+        except Exception:
+            pass
 
     for cand in candidates:
         try:
@@ -2455,6 +2684,7 @@ def ensure_valid_url(url: str) -> tuple[str, str]:
     normalized = url.strip()
     if not normalized or not re.match(r"^https?://", normalized, flags=re.IGNORECASE):
         raise ValueError("Please provide a valid URL that starts with http:// or https://")
+    assert_public_url(normalized)
     platform = platform_name(normalized)
     # Unknown platforms are passed to yt-dlp's generic extractor — it supports 1000+ sites.
     return normalized, platform or "Web"
@@ -2464,6 +2694,7 @@ def ensure_http_url(url: str) -> str:
     normalized = url.strip()
     if not normalized or not re.match(r"^https?://", normalized, flags=re.IGNORECASE):
         raise ValueError("Please provide a valid URL that starts with http:// or https://")
+    assert_public_url(normalized)
     return normalized
 
 
@@ -2475,6 +2706,7 @@ def sanitize_name(value: str) -> str:
 # yt-dlp: never use `best[acodec!=none]` as a fallback — it matches audio-only formats (m4a/opus).
 # Always require video via merge (`bestvideo*+bestaudio`, …) or a progressive file with both tracks.
 DEFAULT_VIDEO_FORMAT = (
+    "bestvideo*[height<=1080]+bestaudio/"
     "bestvideo*+bestaudio/"
     "best[vcodec!=none][acodec!=none]/"
     "bestvideo+bestaudio/"
@@ -2733,6 +2965,7 @@ def _is_generic_recoverable_error(exc: Exception) -> bool:
 
 def _resolve_short_url(url: str) -> str:
     """Follow redirects for short URLs (vt.tiktok.com, t.co, etc.) before extraction."""
+    assert_public_url(url)
     host = (urlparse(url).netloc or "").lower().lstrip("www.")
     needs_resolve = any(h in host for h in ("vt.tiktok.com", "t.co", "bit.ly", "tinyurl.com", "ow.ly", "rb.gy"))
     if not needs_resolve:
@@ -2744,9 +2977,10 @@ def _resolve_short_url(url: str) -> str:
             method="HEAD",
         )
         req.set_unredirected_header("User-Agent", _UA_MOBILE)
-        with urlopen(req, timeout=8) as resp:
+        with build_opener(_SsrfSafeRedirectHandler()).open(req, timeout=8) as resp:
             final = resp.url
             if final and final.startswith("http"):
+                assert_public_url(final)
                 LOGGER.info("short_url_resolved %s -> %s", url, final)
                 return final
     except Exception as exc:
@@ -2868,16 +3102,19 @@ def build_options(
     ffmpeg_location = resolve_ffmpeg_location()
 
     browser_headers = _make_probe_headers()
+    playlist_items = f"1-{_playlist_limit()}" 
     fmt = str(selector or DEFAULT_VIDEO_FORMAT)
     insecure = (os.getenv("PULSEDROP_INSECURE_SSL") or "").strip().lower() in {"1", "true", "yes", "on"}
     options = {
         "format": fmt,
         "outtmpl": output_template,
         "noplaylist": not playlist_mode,
-        "concurrent_fragment_downloads": 16,
-        "retries": 40,
-        "fragment_retries": 40,
-        "extractor_retries": 8,
+        "playlist_items": playlist_items if playlist_mode else "1",
+        "concurrent_fragment_downloads": _env_int("PULSEDROP_CONCURRENT_FRAGMENTS", 4, minimum=1, maximum=16),
+        "retries": _env_int("PULSEDROP_RETRIES", 8, minimum=0, maximum=40),
+        "fragment_retries": _env_int("PULSEDROP_FRAGMENT_RETRIES", 8, minimum=0, maximum=40),
+        "extractor_retries": _env_int("PULSEDROP_EXTRACTOR_RETRIES", 4, minimum=0, maximum=20),
+        "max_filesize": _max_file_size_bytes(),
         "socket_timeout": 60,
         "source_address": "0.0.0.0",
         "http_headers": browser_headers,
@@ -2913,13 +3150,13 @@ def build_options(
     if _aria2c_path() and "+" not in fmt:
         options["external_downloader"] = "aria2c"
         options["external_downloader_args"] = [
-            "-x16",
-            "-s16",
+            "-x4",
+            "-s4",
             "-k4M",
             "--file-allocation=none",
             "--summary-interval=0",
-            "--max-connection-per-server=16",
-            "--min-split-size=4M",
+            "--max-connection-per-server=4",
+            "--min-split-size=8M",
         ]
 
     return options
@@ -4118,7 +4355,7 @@ def extract_playlist_quality_options(url: str, cookies_file: str | None = None, 
     cookies_file = _resolve_cookie_file(cookies_file)
     info_opts = _make_base_probe_opts(platform, cookies_file, proxy_url)
     info_opts["noplaylist"] = False
-    info_opts["playlist_items"] = "1-8"
+    info_opts["playlist_items"] = f"1-{_playlist_limit()}"
     info_opts["lazy_playlist"] = True
 
     try:
@@ -4216,7 +4453,8 @@ def _download_direct_media_url(
     options = {
         "outtmpl": output_template,
         "noplaylist": True,
-        "retries": 20,
+        "retries": _env_int("PULSEDROP_RETRIES", 8, minimum=0, maximum=40),
+        "max_filesize": _max_file_size_bytes(),
         "socket_timeout": 45,
         "source_address": "0.0.0.0",
         "quiet": False,
@@ -4256,7 +4494,7 @@ def _download_youtube_playlist_via_api(
     videos = info.get("videos") if isinstance(info.get("videos"), list) else []
     if not videos:
         raise RuntimeError("YouTube API fallback returned an empty playlist.")
-    max_items = max(1, int((os.getenv("PULSEDROP_API_PLAYLIST_LIMIT") or "30").strip() or "30"))
+    max_items = _playlist_limit()
     total = min(len(videos), max_items)
     downloaded = 0
     for idx, item in enumerate(videos[:max_items], start=1):
@@ -4317,6 +4555,8 @@ def run_single_job(
             ensure_job_not_cancelled(job_id)
             status = entry.get("status")
             if status == "downloading":
+                if (entry.get("total_bytes") or 0) > _max_file_size_bytes() or (entry.get("downloaded_bytes") or 0) > _max_file_size_bytes():
+                    raise RuntimeError(f"Download exceeds the maximum allowed size ({format_size(_max_file_size_bytes())}).")
                 total = entry.get("total_bytes") or entry.get("total_bytes_estimate") or 0
                 done = entry.get("downloaded_bytes") or 0
                 percent = (float(done) / float(total) * 100.0) if total else 0.0
@@ -4387,6 +4627,7 @@ def run_single_job(
                     ensure_job_not_cancelled(job_id)
                     final_file = _resolve_output_video_file(None, files)
                     final_file = _prefer_mp4_output(final_file, temp_dir)
+                    _check_artifact_size(final_file)
                     safe_label = sanitize_name(label or "download")
                     ext = final_file.suffix or ".mp4"
                     download_name = f"{safe_label}{ext}"
@@ -4411,6 +4652,7 @@ def run_single_job(
         ensure_job_not_cancelled(job_id)
         final_file = _resolve_output_video_file(info, files)
         final_file = _prefer_mp4_output(final_file, temp_dir)
+        _check_artifact_size(final_file)
         video_title = _extract_title(info, fallback=label)
         safe_label = sanitize_name(video_title)
         ext = final_file.suffix or ".mp4"
@@ -4459,6 +4701,8 @@ def run_playlist_job(
             status = entry.get("status")
             if status == "downloading":
                 total = entry.get("total_bytes") or entry.get("total_bytes_estimate") or 0
+                if (entry.get("total_bytes") or 0) > _max_file_size_bytes() or (entry.get("downloaded_bytes") or 0) > _max_file_size_bytes():
+                    raise RuntimeError(f"Download exceeds the maximum allowed size ({format_size(_max_file_size_bytes())}).")
                 done = entry.get("downloaded_bytes") or 0
                 file_percent = (float(done) / float(total) * 100.0) if total else 0.0
                 info = entry.get("info_dict", {})
@@ -4518,6 +4762,7 @@ def run_playlist_job(
             for file_path in media_files:
                 zf.write(file_path, arcname=file_path.name)
 
+        _check_artifact_size(zip_path)
         update_job(
             job_id,
             status="completed",
@@ -4561,6 +4806,8 @@ def run_direct_job(
             ensure_job_not_cancelled(job_id)
             status = entry.get("status")
             if status == "downloading":
+                if (entry.get("total_bytes") or 0) > _max_file_size_bytes() or (entry.get("downloaded_bytes") or 0) > _max_file_size_bytes():
+                    raise RuntimeError(f"Download exceeds the maximum allowed size ({format_size(_max_file_size_bytes())}).")
                 total = entry.get("total_bytes") or entry.get("total_bytes_estimate") or 0
                 done = entry.get("downloaded_bytes") or 0
                 percent = (float(done) / float(total) * 100.0) if total else 0.0
@@ -4762,6 +5009,7 @@ def run_direct_job(
         ensure_job_not_cancelled(job_id)
         final_file = _resolve_output_video_file(info, files)
         final_file = _prefer_mp4_output(final_file, temp_dir)
+        _check_artifact_size(final_file)
         video_title = _extract_title(info, fallback=label)
         safe_label = sanitize_name(video_title)
         ext = final_file.suffix or ".mp4"
@@ -4787,6 +5035,17 @@ def run_direct_job(
             update_job(job_id, status="failed", error=_friendly_job_error(exc), detail="Failed")
             if temp_dir:
                 _cleanup_path(temp_dir)
+
+
+def _queued_download_runner(job_id, mode, url, selector, label, cookies_file, proxy_url) -> None:
+    _DOWNLOAD_SEMAPHORE.acquire()
+    try:
+        if is_job_cancelled(job_id):
+            update_job(job_id, status="cancelled", error="Download cancelled by user", detail="Cancelled")
+            return
+        process_download_job(job_id, mode, url, selector, label, cookies_file, proxy_url)
+    finally:
+        _DOWNLOAD_SEMAPHORE.release()
 
 
 def process_download_job(
@@ -4879,6 +5138,13 @@ def health() -> Response:
             "database": db_ok,
             "redis": redis_ok,
             "redis_url_configured": redis_url_configured,
+            "limits": {
+                "max_file_size_mb": _env_int("PULSEDROP_MAX_FILE_SIZE_MB", 700, minimum=1),
+                "max_playlist_items": _playlist_limit(),
+                "concurrent_downloads": _max_concurrent_downloads(),
+                "artifact_ttl_seconds": int(_artifact_ttl_seconds()),
+            },
+            "js_runtime_name": js_runtime,
         }
     )
 
@@ -4903,7 +5169,10 @@ def qualities() -> Response:
             return jsonify(_with_optional_request_id(cached))
         # Re-probe YouTube if cached list looks truncated (common with transient extractor/client limits).
         LOGGER.info("quality_cache_bypass request_id=%s reason=truncated_youtube url=%s", _request_id(), url)
-    result = extract_quality_options(url, cookies_file=cookies_file, proxy_url=proxy_url)
+    try:
+        result = extract_quality_options(url, cookies_file=cookies_file, proxy_url=proxy_url)
+    except ValueError as exc:
+        raise APIError(str(exc), 400, "validation_error")
     _quality_cache_set("single", url, cookies_file, proxy_url, result)
     result["cached"] = False
     return jsonify(_with_optional_request_id(result))
@@ -4921,7 +5190,10 @@ def direct_qualities() -> Response:
     if cached:
         cached["cached"] = True
         return jsonify(_with_optional_request_id(cached))
-    result = extract_direct_quality_options(url, cookies_file=cookies_file, proxy_url=proxy_url)
+    try:
+        result = extract_direct_quality_options(url, cookies_file=cookies_file, proxy_url=proxy_url)
+    except ValueError as exc:
+        raise APIError(str(exc), 400, "validation_error")
     _quality_cache_set("direct", url, cookies_file, proxy_url, result)
     result["cached"] = False
     return jsonify(_with_optional_request_id(result))
@@ -4939,7 +5211,10 @@ def playlist_qualities() -> Response:
     if cached:
         cached["cached"] = True
         return jsonify(_with_optional_request_id(cached))
-    result = extract_playlist_quality_options(url, cookies_file=cookies_file, proxy_url=proxy_url)
+    try:
+        result = extract_playlist_quality_options(url, cookies_file=cookies_file, proxy_url=proxy_url)
+    except ValueError as exc:
+        raise APIError(str(exc), 400, "validation_error")
     _quality_cache_set("playlist", url, cookies_file, proxy_url, result)
     result["cached"] = False
     return jsonify(_with_optional_request_id(result))
@@ -4952,9 +5227,9 @@ def start_download() -> Response:
     url = str(payload.get("url", ""))
     selector = str(payload.get("selector", ""))
     label = str(payload.get("label", "video"))
-    user_proxy = str(payload.get("proxy", "") or "").strip() or None
-    proxy_url = _resolve_proxy_url(user_proxy)
-    raw_cookies_file = str(payload.get("cookies", "") or "").strip() or None
+    # Security: client-supplied proxy/cookies paths are ignored; server env only.
+    proxy_url = _resolve_proxy_url(None)
+    raw_cookies_file = None
 
     if mode not in {"single", "playlist", "direct"}:
         raise APIError("Invalid mode", 400, "invalid_mode")
@@ -4993,9 +5268,10 @@ def start_download() -> Response:
         queued = False
 
     if not queued:
-        update_job(job_id, status="queued", detail="Queued (local worker)")
+        busy = _DOWNLOAD_SEMAPHORE._value < _max_concurrent_downloads() if hasattr(_DOWNLOAD_SEMAPHORE, "_value") else False
+        update_job(job_id, status="queued", detail="Queued — waiting for current download to finish" if busy else "Queued (local worker)")
         thread = threading.Thread(
-            target=process_download_job,
+            target=_queued_download_runner,
             args=(job_id, mode, url, selector, label, cookies_file, proxy_url),
             daemon=True,
         )
@@ -5087,13 +5363,10 @@ def cancel_download() -> Response:
     if not _job_accessible_by_requester(job, _request_owner_id()):
         return _json_error("Job not found", 404)
     
-    # Mark job as cancelled
-    if job.status in ("queued", "downloading"):
-        job.status = "cancelled"
-        job.error = "Download cancelled by user"
-        update_job(job_id, status="cancelled", error="Download cancelled by user")
-    
-    return jsonify(_with_optional_request_id({"job_id": job_id, "status": "cancelled"}))
+    if job.status in ("queued", "downloading", "processing", "retrying"):
+        update_job(job_id, status="cancelled", error="Download cancelled by user", detail="Cancelled")
+        return jsonify(_with_optional_request_id({"job_id": job_id, "status": "cancelled"}))
+    return jsonify(_with_optional_request_id({"job_id": job_id, "status": job.status}))
 
 
 def _mimetype_for_download(artifact_path: Path, download_name: str) -> str:
@@ -5169,8 +5442,15 @@ def main() -> int:
         return run_worker_loop()
 
     if args.serve or not args.url:
-        print(f"Starting web app on http://{args.host}:{args.port}")
-        APP.run(host=args.host, port=args.port, debug=False)
+        port = args.port
+        env_port = (os.getenv("PORT") or "").strip()
+        if env_port:
+            try:
+                port = int(env_port)
+            except ValueError:
+                pass
+        print(f"Starting web app on http://{args.host}:{port}")
+        APP.run(host=args.host, port=port, debug=False)
         return 0
 
     try:
