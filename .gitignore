@@ -22,3 +22,6 @@ pulsedrop_jobs.sqlite3
 # Optional local secrets and cookies
 cookies.txt
 .env
+
+pulsedrop_jobs.sqlite3-wal
+pulsedrop_jobs.sqlite3-shm
