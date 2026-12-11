@@ -1709,7 +1709,7 @@ HTML_TEMPLATE = """
     <footer class="app-footer">
       Vuleo Ulta palta download korben na
       <br>
-      GitHub: <a class="link-download" href="https://github.com/rakib-007" target="_blank" rel="noopener noreferrer">github.com/rakib-007</a>
+      GitHub: <a class="link-download" href="https://github.com/rakibulislamsifat" target="_blank" rel="noopener noreferrer">github.com/rakibulislamsifat</a>
     </footer>
   </div>
 
